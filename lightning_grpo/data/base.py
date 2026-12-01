@@ -721,16 +721,43 @@ class BaseDataModule(LightningDataModule):
             )
             return mapped.with_format(None) if table_output else mapped
 
-        return dataset.map(
-            transform,
-            batched=True,
-            batch_size=self.data_config.preprocessing_batch_size,
-            num_proc=self.data_config.num_workers,
-            remove_columns=dataset_column_names(dataset),
-            load_from_cache_file=self.data_config.preprocessing_use_cache,
-            keep_in_memory=self.data_config.preprocessing_keep_in_memory,
-            desc=desc,
-            **kwargs,
+        def run_map() -> Dataset:
+            return dataset.map(
+                transform,
+                batched=True,
+                batch_size=self.data_config.preprocessing_batch_size,
+                num_proc=self.data_config.num_workers,
+                remove_columns=dataset_column_names(dataset),
+                load_from_cache_file=self.data_config.preprocessing_use_cache,
+                keep_in_memory=self.data_config.preprocessing_keep_in_memory,
+                desc=desc,
+                **kwargs,
+            )
+
+        if not self._shared_cache_across_ranks():
+            return run_map()
+
+        mapped = None
+        try:
+            if self.trainer.is_global_zero:
+                mapped = run_map()
+        finally:
+            # Rank 0 reaches the barrier too: it is the one the other ranks wait on, and
+            # an exception there must still release them instead of hanging the run.
+            torch.distributed.barrier()
+        return mapped if mapped is not None else run_map()
+
+    def _shared_cache_across_ranks(self) -> bool:
+        """Whether a multi-process run shares one readable `map` cache directory."""
+
+        trainer = self.trainer
+        return (
+            self.data_config.preprocessing_use_cache
+            and not self.data_config.preprocessing_keep_in_memory
+            and trainer is not None
+            and trainer.world_size > 1
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
         )
 
     def build_sequence_packer(self, max_seq_length: int) -> SequencePacker:
