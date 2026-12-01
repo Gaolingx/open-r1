@@ -1835,8 +1835,8 @@ def apply_liger_kernel_to_nekomind_moe2(
                 # Sparse MoE block
                 if hasattr(mlp, "experts"):
                     _patch_swiglu_module(mlp.experts, LigerExperts)
-                    if hasattr(mlp, "shared_expert"):
-                        _patch_swiglu_module(mlp.shared_expert, LigerQwen3MoeSwiGLUMLP)
+                    if hasattr(mlp, "shared_experts"):
+                        _patch_swiglu_module(mlp.shared_experts, LigerQwen3MoeSwiGLUMLP)
                 # Dense MLP block
                 else:
                     _patch_swiglu_module(mlp, LigerQwen3MoeSwiGLUMLP)
