@@ -13,11 +13,11 @@ from transformers import PreTrainedTokenizerBase
 from lightning_grpo.utils.configs.base import DataConfig, ModelConfig, OptimizationConfig
 from lightning_grpo.utils.configs.grpo import GRPORolloutConfig
 from lightning_grpo.data.base import (
-    ChatTemplateProcessor,
     ChatTemplateDataModule,
     resolve_shuffle_state,
     iter_batch_samples,
 )
+from lightning_grpo.utils.data_utils import apply_chat_template
 from lightning_grpo.utils.modeling_common import load_tokenizer
 
 
@@ -85,7 +85,6 @@ class GRPODataModule(ChatTemplateDataModule):
         self.optimization_config = optimization_config
         self.rollout_config = rollout_config
         self.tokenizer = load_tokenizer(model_config)
-        self.chat_processor = ChatTemplateProcessor(self.tokenizer)
         self.collator = GRPORolloutCollator(self.tokenizer, rollout_config)
 
     def setup(self, stage: Optional[str] = None) -> None:
@@ -108,7 +107,7 @@ class GRPODataModule(ChatTemplateDataModule):
         functions through `metadata`, so reward-specific fields need no registration here.
         """
 
-        chat_processor = self.chat_processor
+        processing_class = self.tokenizer
         messages_column = self.data_config.messages_column
         add_generation_prompt = self.data_config.add_generation_prompt
 
@@ -124,11 +123,12 @@ class GRPODataModule(ChatTemplateDataModule):
             for sample in iter_batch_samples(batch):
                 messages, tools = prepare_messages(sample)
                 prompt_texts.append(
-                    chat_processor.render(
-                        messages,
-                        add_generation_prompt=add_generation_prompt,
+                    apply_chat_template(
+                        {"messages": messages},
+                        processing_class,
                         tools=tools,
-                    )
+                        add_generation_prompt=add_generation_prompt,
+                    )["text"]
                 )
                 reward_metadata = {
                     key: value for key, value in sample.items() if key != messages_column

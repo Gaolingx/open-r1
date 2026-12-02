@@ -92,6 +92,10 @@ def compute_liger_sft_loss(
     # liger supports dft loss by just passing use_token_scaling=True
     use_token_scaling = (loss_type == "dft")
 
+    # Forward extra model inputs (pixel_values, image_grid_thw, ...) for vision-language batches.
+    model_inputs = {
+        key: value for key, value in batch.items() if key not in {"labels", "input_ids", "attention_mask", "seq_lengths"}
+    }
     outputs = model(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -100,6 +104,7 @@ def compute_liger_sft_loss(
         ignore_index=ignore_index,
         label_smoothing=label_smoothing,
         use_token_scaling=use_token_scaling,
+        **model_inputs,
     )
     loss = outputs.loss
 

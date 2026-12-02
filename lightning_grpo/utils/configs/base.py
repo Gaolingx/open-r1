@@ -50,6 +50,9 @@ class ModelConfig:
     model_generation_config_path: Optional[str] = None
     model_init_kwargs: dict[str, Any] = field(default_factory=dict)
     trust_remote_code: bool = False
+    # `None` auto-detects a vision-language checkpoint from its config; set explicitly
+    # for custom architectures the detector does not recognize.
+    is_multimodal: Optional[bool] = None
     attn_implementation: Optional[str] = "flash_attention_2"
     chat_template: Optional[str] = None
     eos_token: Optional[str] = None

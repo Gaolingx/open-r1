@@ -22,10 +22,13 @@ from datasets import (
     load_dataset,
 )
 from lightning import LightningDataModule
+from packaging.version import Version
+import transformers
 from torch.utils.data import DataLoader
 
 from lightning_grpo.utils.configs.base import DataConfig, DatasetConfig
 from lightning_grpo.utils.data_utils import pack_dataset as pack_token_dataset
+from lightning_grpo.utils.data_utils import prepare_multimodal_messages
 
 
 SYSTEM_PROMPTS = [
@@ -104,95 +107,11 @@ def preprocess_chat_messages(
     for message in messages:
         if not isinstance(message, Mapping) or not message.get("role"):
             raise TypeError(f"Every chat message must be a dict with a 'role', got {message!r}.")
-        current = dict(message)
-        if current.get("content") is None:
-            current["content"] = ""
-        normalized.append(current)
+        normalized.append(dict(message))
 
     if system_prompt and normalized[0].get("role") != "system":
         normalized.insert(0, {"role": "system", "content": system_prompt})
     return normalized, tools
-
-
-class ChatTemplateProcessor:
-    """Shared renderer/tokenizer for converter-normalized chat samples."""
-
-    def __init__(self, tokenizer: Any) -> None:
-        self.tokenizer = tokenizer
-
-    @staticmethod
-    def should_add_generation_prompt(messages: list[dict[str, Any]], enabled: bool) -> bool:
-        """Decide whether chat rendering should append a generation prompt."""
-
-        return enabled and (not messages or messages[-1].get("role") != "assistant")
-
-    def render(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        add_generation_prompt: bool = False,
-        tools: Any = None,
-        **chat_template_kwargs: Any,
-    ) -> str:
-        """Render messages to text with the tokenizer chat template."""
-
-        return apply_chat_template(
-            tokenizer=self.tokenizer,
-            messages=messages,
-            add_generation_prompt=add_generation_prompt,
-            tools=tools,
-            **chat_template_kwargs,
-        )
-
-    def tokenize(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        add_generation_prompt: bool = False,
-        tools: Any = None,
-        max_length: Optional[int],
-        return_assistant_tokens_mask: bool = False,
-    ) -> dict[str, Any]:
-        """Tokenize chat messages through tokenizer templates with a text fallback."""
-
-        truncation = max_length is not None
-
-        if hasattr(self.tokenizer, "apply_chat_template"):
-            try:
-                tokenized = self.tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=True,
-                    add_generation_prompt=add_generation_prompt,
-                    tools=tools,
-                    truncation=truncation,
-                    max_length=max_length,
-                    return_dict=True,
-                    return_assistant_tokens_mask=return_assistant_tokens_mask,
-                )
-                if isinstance(tokenized, Mapping):
-                    return dict(tokenized)
-                if hasattr(tokenized, "keys"):
-                    return {key: tokenized[key] for key in tokenized.keys()}
-                return {"input_ids": list(tokenized), "attention_mask": [1] * len(tokenized)}
-            except TypeError:
-                pass
-
-        text = self.render(
-            messages,
-            add_generation_prompt=add_generation_prompt,
-            tools=tools,
-        )
-        tokenized = self.tokenizer(
-            text,
-            truncation=truncation,
-            max_length=max_length,
-            padding=False,
-            add_special_tokens=False,
-        )
-        return {
-            "input_ids": list(tokenized["input_ids"]),
-            "attention_mask": list(tokenized["attention_mask"]),
-        }
 
 
 DEFAULT_VAL_SPLIT_NAME = "test"
@@ -391,34 +310,6 @@ def load_dataset_from_config(data_config: DataConfig) -> DatasetDict | IterableD
     return dataset_dict
 
 
-def apply_chat_template(
-    tokenizer: Any,
-    messages: list[dict[str, str]],
-    add_generation_prompt: bool = False,
-    tools: Any = None,
-    return_assistant_tokens_mask: bool = False,
-    **chat_template_kwargs: Any,
-) -> str:
-    """Render messages into a training string with the tokenizer template."""
-
-    if tokenizer.chat_template is None:
-        rendered = []
-        for message in messages:
-            rendered.append(f"<{message['role']}>\n{message['content']}")
-        if add_generation_prompt:
-            rendered.append("<assistant>\n")
-        return "\n".join(rendered)
-
-    return tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=add_generation_prompt,
-        tools=tools,
-        return_assistant_tokens_mask=return_assistant_tokens_mask,
-        **chat_template_kwargs,
-    )
-
-
 SEQ_LENGTHS_COLUMN = "seq_lengths"
 """Column recording the length of every packed document inside a packed row."""
 
@@ -531,6 +422,106 @@ class PackedCausalLMCollator:
                 if offset > 0:
                     labels[row, offset] = self.ignore_index
                 offset += length
+
+
+class VisionLanguageModelingCollator:
+    """Tokenize and process raw multimodal chat rows into a model-ready batch.
+
+    Vision datasets are not preprocessed: caching pixel tensors is expensive and brittle,
+    so rows keep their `messages` and images untouched and the processor runs here. This
+    mirrors TRL's `DataCollatorForVisionLanguageModeling` for the language-modeling case.
+    """
+
+    def __init__(
+        self,
+        processor: Any,
+        *,
+        max_length: Optional[int],
+        ignore_index: int = -100,
+        assistant_only_loss: bool = False,
+        messages_column: str = "messages",
+        images_column: str = "images",
+        tools_column: str = "tools",
+        system_prompt: Optional[str] = None,
+        add_system_ratio: float = 0.0,
+        seed: int = 42,
+    ) -> None:
+        self.processor = processor
+        self.max_length = max_length
+        self.ignore_index = ignore_index
+        self.assistant_only_loss = assistant_only_loss
+        self.messages_column = messages_column
+        self.images_column = images_column
+        self.tools_column = tools_column
+        self.system_prompt = system_prompt
+        self.add_system_ratio = add_system_ratio
+        self.seed = seed
+
+    def __call__(self, batch: list[dict[str, Any]]) -> dict[str, Any]:
+        """Prepare one batch of raw multimodal samples."""
+
+        prepared_messages: list[list[dict[str, Any]]] = []
+        for sample in batch:
+            messages = sample.get(self.messages_column)
+            if not messages:
+                raise KeyError(
+                    f"Sample carries no non-empty '{self.messages_column}' column. "
+                    "Multimodal datasets must provide OpenAI messages."
+                )
+            messages, _ = preprocess_chat_messages(
+                messages,
+                tools=sample.get(self.tools_column),
+                system_prompt=sample_system_prompt(
+                    self.system_prompt,
+                    self.add_system_ratio,
+                    messages,
+                    seed=self.seed,
+                ),
+            )
+            images = sample.get(self.images_column)
+            if images is None:
+                images = sample.get("image")
+            if images is None:
+                images = []
+            elif not isinstance(images, (list, tuple)):
+                images = [images]
+            prepared_messages.append(prepare_multimodal_messages(messages, images=list(images)))
+
+        return self._collate(prepared_messages)
+
+    def _collate(self, messages: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        processor_kwargs = {
+            "padding": True,
+            "padding_side": "right",
+            "truncation": self.max_length is not None,
+            "max_length": self.max_length,
+            # The chat template already emits the special tokens.
+            "add_special_tokens": False,
+        }
+        # transformers 5.4 moved processor kwargs under `processor_kwargs`.
+        if Version(transformers.__version__) >= Version("5.4.0"):
+            template_kwargs = {"processor_kwargs": processor_kwargs}
+        else:
+            template_kwargs = processor_kwargs
+
+        output = self.processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            return_assistant_tokens_mask=self.assistant_only_loss,
+            **template_kwargs,
+        )
+
+        labels = output["input_ids"].clone()
+        labels[output["attention_mask"] == 0] = self.ignore_index
+        if self.assistant_only_loss:
+            assistant_masks = output.pop("assistant_masks")
+            labels[assistant_masks == 0] = self.ignore_index
+        output["labels"] = labels
+        # Processors return a BatchFeature; a plain dict keeps Lightning's device
+        # transfer and the model call simple.
+        return dict(output)
 
 
 class BaseDataModule(LightningDataModule):
@@ -696,11 +687,7 @@ class BaseDataModule(LightningDataModule):
 
 
 class ChatTemplateDataModule(BaseDataModule):
-    """Base class for chat-style pipelines reading OpenAI-style message columns.
-
-    Subclasses are expected to set `self.chat_processor` before calling
-    `prepare_messages`.
-    """
+    """Base class for chat-style pipelines reading OpenAI-style message columns."""
 
     def __init__(
         self,

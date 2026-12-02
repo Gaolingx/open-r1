@@ -23,6 +23,9 @@ class ChatDataConfig(DataConfig):
     tools_column: str = "tools"
     """Optional column holding the OpenAI `tools` request parameter for that row."""
 
+    images_column: str = "images"
+    """Optional column holding the row's images; enables the multimodal collator path."""
+
     add_generation_prompt: bool = True
 
 
@@ -34,6 +37,9 @@ class SFTDataConfig(ChatDataConfig):
     assistant_only_loss: bool = False
     ignore_index: int = -100
     packing_enabled: bool = True
+    # SFT targets sit at the conversation end, so `keep_end` preserves them. Vision
+    # datasets must use `keep_start` because image tokens live in the prompt.
+    truncation_mode: Literal["keep_start", "keep_end"] = "keep_end"
 
 
 @dataclass

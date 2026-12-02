@@ -182,14 +182,12 @@ def compute_standard_cross_entropy_loss(
     loss_parallel_enabled: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute standard CE loss and collect MoE routing diagnostics."""
-    input_ids = batch["input_ids"]
-    attention_mask = batch.get("attention_mask")
-
-    outputs = model(
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        use_cache=False,
-    )
+    # Forward every model input (pixel_values, image_grid_thw, ...), not just token ids,
+    # so the same loss path serves vision-language batches.
+    model_inputs = {
+        key: value for key, value in batch.items() if key not in {"labels", "seq_lengths"}
+    }
+    outputs = model(**model_inputs, use_cache=False)
 
     ce_loss = compute_cross_entropy_loss(
         outputs.logits,
@@ -257,14 +255,10 @@ def compute_standard_sft_loss(
             loss_parallel_enabled=loss_parallel_enabled,
         )
     elif loss_type == "dft":
-        input_ids = batch["input_ids"]
-        attention_mask = batch.get("attention_mask")
-        
-        outputs = model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-        )
+        model_inputs = {
+            key: value for key, value in batch.items() if key not in {"labels", "seq_lengths"}
+        }
+        outputs = model(**model_inputs, use_cache=False)
 
         # Compute DFT loss
         loss = dft_loss(outputs, labels)

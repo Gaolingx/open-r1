@@ -9,7 +9,14 @@ import torch
 import torch.distributed as dist
 from torch.distributed.checkpoint.state_dict import get_model_state_dict
 from peft import PeftModel
-from transformers import AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase
+from transformers import (
+    AutoConfig,
+    AutoProcessor,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    ProcessorMixin,
+)
 from transformers.optimization import get_scheduler
 from transformers.trainer_utils import unwrap_peft_model
 from lightning.pytorch.utilities import rank_zero_info
@@ -188,18 +195,38 @@ def build_scheduler(
     }
 
 
-def load_tokenizer(model_config: ModelConfig) -> PreTrainedTokenizerBase:
-    """Load and normalize the tokenizer."""
+def model_is_multimodal(model_config: ModelConfig) -> bool:
+    """Whether the configured checkpoint is a vision-language model.
 
-    if model_config.custom_model and not model_config.tokenizer_name_or_path:
-        raise ValueError(f"custom_model requires `tokenizer_name_or_path` for tokenizer loading.")
+    An explicit `model.is_multimodal` wins. Otherwise the model config is inspected for a
+    vision tower or image-token attributes, which covers the common VLM families
+    (Qwen2-VL/2.5-VL, Llama-3.2-Vision, Gemma3, Pixtral, Idefics, LLaVA).
+    """
 
-    tokenizer_name = model_config.tokenizer_name_or_path or model_config.model_name_or_path
-    tokenizer = AutoTokenizer.from_pretrained(
-        tokenizer_name,
-        revision=model_config.model_revision,
-        trust_remote_code=model_config.trust_remote_code,
+    if model_config.is_multimodal is not None:
+        return model_config.is_multimodal
+    if not model_config.model_name_or_path:
+        return False
+
+    try:
+        config = AutoConfig.from_pretrained(
+            model_config.model_name_or_path,
+            revision=model_config.model_revision,
+            trust_remote_code=model_config.trust_remote_code,
+        )
+    except Exception:
+        return False
+
+    if getattr(config, "vision_config", None) is not None:
+        return True
+    return any(
+        getattr(config, attribute, None) is not None
+        for attribute in ("image_token_id", "vision_start_token_id", "image_token_index")
     )
+
+
+def _apply_tokenizer_overrides(tokenizer: PreTrainedTokenizerBase, model_config: ModelConfig) -> None:
+    """Apply the configured chat template / special tokens to a tokenizer or processor tokenizer."""
 
     if model_config.chat_template:
         tokenizer.chat_template = model_config.chat_template
@@ -211,7 +238,50 @@ def load_tokenizer(model_config: ModelConfig) -> PreTrainedTokenizerBase:
         tokenizer.pad_token = tokenizer.eos_token
 
     tokenizer.padding_side = "right"
-    return tokenizer
+
+
+def load_processing_class(
+    model_config: ModelConfig,
+) -> PreTrainedTokenizerBase | ProcessorMixin:
+    """Load the tokenizer, or a processor for vision-language models.
+
+    A processor owns the image tokenizer and prompt expansion, so VLM training must use it
+    for both tokenization and image processing.
+    """
+
+    if model_config.custom_model and not model_config.tokenizer_name_or_path:
+        raise ValueError(f"custom_model requires `tokenizer_name_or_path` for tokenizer loading.")
+
+    source = model_config.tokenizer_name_or_path or model_config.model_name_or_path
+    if model_is_multimodal(model_config):
+        processing_class = AutoProcessor.from_pretrained(
+            source,
+            revision=model_config.model_revision,
+            trust_remote_code=model_config.trust_remote_code,
+        )
+        tokenizer = getattr(processing_class, "tokenizer", None)
+        if tokenizer is None:
+            raise ValueError(
+                f"AutoProcessor returned {type(processing_class).__name__} without a tokenizer for "
+                f"'{source}'. Set `model.tokenizer_name_or_path` or `model.is_multimodal=False`."
+            )
+    else:
+        processing_class = AutoTokenizer.from_pretrained(
+            source,
+            revision=model_config.model_revision,
+            trust_remote_code=model_config.trust_remote_code,
+        )
+        tokenizer = processing_class
+
+    _apply_tokenizer_overrides(tokenizer, model_config)
+    return processing_class
+
+
+def load_tokenizer(model_config: ModelConfig) -> PreTrainedTokenizerBase:
+    """Load and normalize the text tokenizer behind a tokenizer or a VLM processor."""
+
+    processing_class = load_processing_class(model_config)
+    return getattr(processing_class, "tokenizer", processing_class)
 
 
 def compute_per_token_logps(

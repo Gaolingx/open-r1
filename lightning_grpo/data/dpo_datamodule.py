@@ -11,7 +11,6 @@ from transformers import PreTrainedTokenizerBase
 from lightning_grpo.utils.configs.base import ModelConfig, OptimizationConfig
 from lightning_grpo.utils.configs.dpo import DPODataConfig
 from lightning_grpo.data.base import (
-    ChatTemplateProcessor,
     ChatTemplateDataModule,
     preprocess_chat_messages,
     resolve_pad_token_id,
@@ -19,6 +18,7 @@ from lightning_grpo.data.base import (
     iter_batch_samples,
     sample_system_prompt,
 )
+from lightning_grpo.utils.data_utils import _tokenize, common_prefix_length
 from lightning_grpo.utils.modeling_common import load_tokenizer
 
 
@@ -123,7 +123,6 @@ class DPODataModule(ChatTemplateDataModule):
         )
         self.optimization_config = optimization_config
         self.tokenizer = load_tokenizer(model_config)
-        self.chat_processor = ChatTemplateProcessor(self.tokenizer)
         self.collator = DPOBatchCollator(self.tokenizer, ignore_index=self.data_config.ignore_index)
 
     def setup(self, stage: Optional[str] = None) -> None:
@@ -150,7 +149,7 @@ class DPODataModule(ChatTemplateDataModule):
     def _tokenize_dataset(self, dataset: Dataset) -> Dataset:
         """Convert dataset rows into tokenized DPO preference pairs."""
 
-        chat_processor = self.chat_processor
+        tokenizer = self.tokenizer
         max_seq_length = self.data_config.max_seq_length
         chosen_column = self.data_config.chosen_column
         rejected_column = self.data_config.rejected_column
@@ -162,13 +161,8 @@ class DPODataModule(ChatTemplateDataModule):
 
         def tokenize_messages(messages: list[dict[str, Any]]) -> list[int]:
             """Tokenize a list of chat messages using the chat template."""
-            processed = chat_processor.tokenize(
-                messages,
-                add_generation_prompt=False,
-                tools=None,
-                max_length=max_seq_length,
-            )
-            return list(processed["input_ids"])
+            processed = _tokenize(tokenizer, messages, add_generation_prompt=False)
+            return list(processed["input_ids"])[:max_seq_length]
 
         def preprocess_batch(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
             """Tokenize a batch of preference samples into prompt/chosen/rejected ids."""
@@ -200,8 +194,10 @@ class DPODataModule(ChatTemplateDataModule):
                 prompt_ids = tokenize_messages(prompt_messages) if prompt_messages else []
                 chosen_all_ids = tokenize_messages(prompt_messages + chosen_completion)
                 rejected_all_ids = tokenize_messages(prompt_messages + rejected_completion)
-                chosen_ids = chosen_all_ids[len(prompt_ids):]
-                rejected_ids = rejected_all_ids[len(prompt_ids):]
+                # The completion starts where the two tokenizations diverge; templates may render
+                # the prompt alone differently (see common_prefix_length).
+                chosen_ids = chosen_all_ids[common_prefix_length(prompt_ids, chosen_all_ids):]
+                rejected_ids = rejected_all_ids[common_prefix_length(prompt_ids, rejected_all_ids):]
 
                 # Truncating the prompt is pointless: the completions were already split
                 # off the same truncated window, so a prompt that fills it leaves nothing

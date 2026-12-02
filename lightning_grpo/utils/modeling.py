@@ -7,11 +7,12 @@ from pathlib import Path
 import lightning as L
 import torch
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model
-from transformers import AutoModelForCausalLM, GenerationConfig, PreTrainedModel, AutoConfig
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, GenerationConfig, PreTrainedModel
 from lightning.pytorch.utilities import rank_zero_info
 
 from lightning_grpo.utils.dtype import resolve_torch_dtype
 from lightning_grpo.utils.models.loader import build_configured_model_class
+from lightning_grpo.utils.modeling_common import model_is_multimodal
 from lightning_grpo.utils.configs.base import ModelConfig, PrecisionConfig
 
 
@@ -72,7 +73,8 @@ def load_causal_lm(model_config: ModelConfig, precision_config: PrecisionConfig)
     if model_config.custom_model:
         model = build_configured_model_class(model_config, precision_config)
     else:
-        model = AutoModelForCausalLM.from_pretrained(
+        auto_class = AutoModelForImageTextToText if model_is_multimodal(model_config) else AutoModelForCausalLM
+        model = auto_class.from_pretrained(
             model_config.model_name_or_path,
             revision=model_config.model_revision,
             trust_remote_code=model_config.trust_remote_code,

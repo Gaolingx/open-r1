@@ -36,12 +36,12 @@ uv venv /path/to/venv --python 3.13
 uv pip install --python /path/to/venv/bin/python -e .
 ```
 
-关键依赖版本（已验证组合）：
+关键依赖版本（文本任务已验证；多模态训练需要 transformers ≥5.18）：
 
 | 包 | 版本 |
 |---|---|
 | torch | 2.11.0+cu128 |
-| transformers | 5.17.0 |
+| transformers | 5.18.0 |
 | trl | 1.17.1 |
 | lightning | 2.6.6 |
 | peft | 0.21.0 |
@@ -119,6 +119,7 @@ python lightning_grpo/scripts/train_sft.py \
 
 - 数据：OpenAI messages 列（`data.messages_column`，默认 `messages`）
 - `data.completion_only_loss` / `assistant_only_loss` 控制只对 assistant 段算 loss
+- 多模态：数据集带 `data.images_column`（默认 `images`）时自动切换到 collator 即时处理；此时必须关闭 `packing_enabled`、`completion_only_loss`，并把 `truncation_mode` 设为 `keep_start`。若配置了 `data.columns`，记得把 messages 和 images 列都选中
 - 除公共参数外无额外 CLI 参数
 
 ### 3.3 DPO
@@ -224,7 +225,7 @@ data:
 | task | 必需列 | 说明 |
 |---|---|---|
 | `pretrain` | `data.text_column`（默认 `text`） | 纯文本 |
-| `sft` | `data.messages_column`（默认 `messages`） | `[{role, content}, ...]` |
+| `sft` | `data.messages_column`（默认 `messages`） | `[{role, content}, ...]`；可选 `data.images_column`（默认 `images`）启用多模态 |
 | `dpo` | `chosen` / `rejected` | 同上格式，两条都是完整对话 |
 | `grpo` | `messages` + reward 元数据 | 见 [grpo.md](grpo.md) |
 

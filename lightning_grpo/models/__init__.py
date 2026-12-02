@@ -11,6 +11,7 @@ from lightning_grpo.utils.modeling_common import (
     compile_model_if_configured,
     count_trainable_parameters,
     export_configured_model,
+    load_processing_class,
     load_tokenizer,
 )
 
@@ -25,5 +26,6 @@ __all__ = [
     "compile_model_if_configured",
     "count_trainable_parameters",
     "export_configured_model",
+    "load_processing_class",
     "load_tokenizer",
 ]
