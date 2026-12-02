@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import timedelta
 import hashlib
 import json
 import random
@@ -532,6 +533,7 @@ class BaseDataModule(LightningDataModule):
         self.data_config = data_config
         self.train_dataset: Optional[Dataset | IterableDataset] = None
         self.val_dataset: Optional[Dataset | IterableDataset] = None
+        self._sync_group: Optional[Any] = None
 
     def load_dataset_dict(self) -> DatasetDict | IterableDatasetDict:
         """Load the configured dataset dictionary."""
@@ -639,6 +641,8 @@ class BaseDataModule(LightningDataModule):
         if not self._shared_cache_across_ranks():
             return run()
 
+        # Created before rank 0 starts working so the group rendezvous is immediate.
+        sync_group = self._preprocessing_sync_group()
         mapped = None
         try:
             if self.trainer.is_global_zero:
@@ -646,8 +650,18 @@ class BaseDataModule(LightningDataModule):
         finally:
             # Rank 0 reaches the barrier too: it is the one the other ranks wait on, and
             # an exception there must still release them instead of hanging the run.
-            torch.distributed.barrier()
+            torch.distributed.barrier(group=sync_group)
         return mapped if mapped is not None else run()
+
+    def _preprocessing_sync_group(self) -> Any:
+        """CPU group for the preprocessing barrier; the NCCL watchdog idles out at 30 min."""
+
+        if self._sync_group is None:
+            self._sync_group = torch.distributed.new_group(
+                backend="gloo",
+                timeout=timedelta(seconds=self.data_config.preprocessing_sync_timeout),
+            )
+        return self._sync_group
 
     def _shared_cache_across_ranks(self) -> bool:
         """Whether a multi-process run shares one readable `map` cache directory."""

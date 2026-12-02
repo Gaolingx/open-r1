@@ -241,6 +241,7 @@ data:
   preprocessing_batch_size: 128 # Dataset.map 的 batch
   preprocessing_use_cache: true # 复用 .map 缓存（改预处理逻辑后要清缓存）
   preprocessing_keep_in_memory: false
+  preprocessing_sync_timeout: 86400 # 等待 rank0 预处理缓存的 gloo barrier 超时（秒）
   streaming: false              # true 时用 IterableDataset（大数据集/不落盘）
   shuffle: true
   shuffle_buffer_size: 10000    # streaming 时的 buffer shuffle

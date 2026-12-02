@@ -101,6 +101,8 @@ class DataConfig:
     streaming: bool = False
     preprocessing_use_cache: bool = True
     preprocessing_keep_in_memory: bool = False
+    # Seconds a rank may wait for rank 0's preprocessing cache, mirroring HF's `ddp_timeout`.
+    preprocessing_sync_timeout: int = 24 * 60 * 60
     add_system_ratio: float = 0.0
 
     # sequence packing (requires an in-memory dataset; unsupported with streaming)
