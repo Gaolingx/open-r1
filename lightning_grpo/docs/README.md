@@ -107,7 +107,7 @@ python lightning_grpo/scripts/train_pretrain.py \
 ```
 
 - 数据：纯文本列（`data.text_column`，默认 `text`）
-- 支持序列打包（`data.packing_enabled: true`，默认开）
+- 支持序列打包（`data.packing_enabled: true`，默认开；`data.packing_strategy` 可选 `bfd`/`bfd_split`/`wrapped`）
 - 支持 `liger_kernel.enabled: true`
 
 ### 3.2 SFT
@@ -247,7 +247,7 @@ data:
   cache_dir: ./.cache/huggingface
 ```
 
-> `streaming: true` 会关闭 sequence packing 以外的部分缓存能力，且 `num_workers` 强制为 0。
+> `streaming: true` 会关闭部分缓存能力且 `num_workers` 强制为 0；打包需要内存中的 `Dataset`，因此 streaming 下必须关闭 `data.packing_enabled`。
 
 ---
 

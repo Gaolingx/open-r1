@@ -8,7 +8,6 @@ import json
 import random
 from typing import Any, Callable, Optional
 
-import pyarrow as pa
 import torch
 from datasets import (
     Dataset,
@@ -16,6 +15,8 @@ from datasets import (
     Features,
     IterableDataset,
     IterableDatasetDict,
+    Sequence as SequenceFeature,
+    Value,
     concatenate_datasets,
     interleave_datasets,
     load_dataset,
@@ -24,6 +25,7 @@ from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 from lightning_grpo.utils.configs.base import DataConfig, DatasetConfig
+from lightning_grpo.utils.data_utils import pack_dataset as pack_token_dataset
 
 
 SYSTEM_PROMPTS = [
@@ -44,18 +46,6 @@ def iter_batch_samples(batch: Mapping[str, Sequence[Any]]) -> list[dict[str, Any
     """Convert a batch of columns into a list of row dictionaries."""
 
     return [dict(zip(batch, values)) for values in zip(*batch.values())]
-
-
-def decode_arrow_batch(batch: pa.Table, features: Features) -> dict[str, list[Any]]:
-    """Turn an Arrow batch into the decoded columns the Python path yields.
-
-    Arrow batches keep `Json`/media columns in their storage encoding -- a chat dataset's
-    `messages` column arrives as a JSON string -- while `Dataset.map` decodes the same
-    column before calling the transform.
-    """
-
-    columns = {name: batch.column(name).to_pylist() for name in batch.column_names}
-    return features.decode_batch(columns)
 
 
 def _stable_row_seed(content: Any, seed: int) -> int:
@@ -429,142 +419,19 @@ def apply_chat_template(
     )
 
 
-DOC_STARTS_COLUMN = "doc_starts"
-"""Column recording where each packed document starts inside a packed row."""
-
-TOKEN_DTYPE = pa.int32()
-"""Arrow type of every packed token column.
-
-Declaring it matters: `pyarrow` infers `int64` for plain Python integer lists, which
-doubles the on-disk footprint, while `int32` covers any realistic vocabulary as well as
-any `ignore_index`.
-"""
+SEQ_LENGTHS_COLUMN = "seq_lengths"
+"""Column recording the length of every packed document inside a packed row."""
 
 
-class SequencePacker:
-    """Pack whole token sequences into fixed-length rows.
+def token_column_features(*names: str) -> Features:
+    """Declare token list columns as `int32` in a `Dataset.map` call.
 
-    Packing exists to turn padding tokens into training tokens: instead of one padded
-    row per sample, several samples share a row and the collator pads only the tail of
-    each batch. A sequence is never split across rows and never shrunk to make room
-    for a neighbour, so packing cannot silently drop training signal.
-
-    ``lookahead`` controls how far the packer may reach past the sequence it is
-    currently holding:
-
-    * ``0`` (default) -- strict order-preserving next-fit. The held sequence is placed
-      while it fits and the row is closed the moment it does not, exactly reproducing
-      the source order. Closing a row early leaves a gap, so rows average roughly
-      75-85% full on a realistic length distribution.
-    * ``>0`` -- bounded lookahead. When the held sequence no longer fits, the largest
-      sequence among the next ``lookahead`` that does fit is placed instead, and the
-      skipped sequence is kept for a later row. Sequences move at most ``lookahead``
-      positions and the fill ratio rises to ~95%+.
-
-    ``pack`` returns a `pyarrow.Table` instead of a dict of columns, which is what lets
-    packing run inside `Dataset.map` despite changing the row count: `datasets` requires
-    equal lengths only when it merges a returned dict into the input row, and replaces
-    the input outright when the transform returns a table. Placeholder rows and the
-    `filter` that used to drop them are unnecessary as a result, for streaming and
-    in-memory datasets alike.
+    Declaring the type matters: `pyarrow` infers `int64` for plain Python integer lists,
+    which doubles the on-disk footprint, while `int32` covers any realistic vocabulary
+    as well as any `ignore_index`.
     """
 
-    def __init__(
-        self,
-        max_seq_length: int,
-        *,
-        lookahead: int = 0,
-        enabled: bool = True,
-    ) -> None:
-        self.max_seq_length = int(max_seq_length)
-        self.lookahead = max(0, int(lookahead))
-        self.enabled = bool(enabled)
-
-    def plan(self, lengths: Sequence[int]) -> list[list[int]]:
-        """Group source indices into rows that each fit ``max_seq_length``."""
-
-        if not self.enabled:
-            # Packing disabled: every sequence keeps its own row.
-            return [[index] for index in range(len(lengths))]
-
-        rows: list[list[int]] = []
-        queue = list(range(len(lengths)))
-        row: list[int] = []
-        row_length = 0
-
-        while queue:
-            window = queue[: 1 + self.lookahead]
-            # The largest sequence that still fits keeps rows full.
-            candidate = max(
-                (
-                    position
-                    for position, index in enumerate(window)
-                    if row_length + lengths[index] <= self.max_seq_length
-                ),
-                key=lambda position: lengths[window[position]],
-                default=-1,
-            )
-
-            if candidate < 0:
-                if row:
-                    # Nothing in the window fits next to what is already held.
-                    rows.append(row)
-                    row, row_length = [], 0
-                    continue
-                # An empty row means the sequence itself is longer than max_seq_length.
-                candidate = 0
-
-            index = queue.pop(candidate)
-            row.append(index)
-            row_length += lengths[index]
-            if row_length >= self.max_seq_length:
-                rows.append(row)
-                row, row_length = [], 0
-
-        if row:
-            rows.append(row)
-        return rows
-
-    def pack(self, columns: Mapping[str, Sequence[Sequence[int]]]) -> pa.Table:
-        """Concatenate the planned rows of every parallel column into one Arrow table.
-
-        ``columns`` holds the per-sequence token columns to pack (for example
-        ``{"input_ids": ids, "labels": labels}``), all describing the same sequences.
-        ``doc_starts`` is appended because it is what lets the collator rebuild the
-        boundary loss mask.
-        """
-
-        lengths = [len(sequence) for sequence in next(iter(columns.values()))]
-        for name, sequences in columns.items():
-            if [len(sequence) for sequence in sequences] != lengths:
-                raise ValueError(
-                    f"SequencePacker.pack requires parallel columns, but '{name}' does not "
-                    "describe the same sequences as the first column."
-                )
-
-        plan = self.plan(lengths)
-        packed = {
-            name: [[token for index in row for token in sequences[index]] for row in plan]
-            for name, sequences in columns.items()
-        }
-        packed[DOC_STARTS_COLUMN] = compute_doc_starts(plan, lengths)
-        return pa.table(
-            {name: pa.array(values, type=pa.list_(TOKEN_DTYPE)) for name, values in packed.items()}
-        )
-
-
-def compute_doc_starts(plan: Sequence[Sequence[int]], lengths: Sequence[int]) -> list[list[int]]:
-    """Return the offset of every packed document inside its row."""
-
-    starts_by_row: list[list[int]] = []
-    for row in plan:
-        starts: list[int] = []
-        offset = 0
-        for index in row:
-            starts.append(offset)
-            offset += lengths[index]
-        starts_by_row.append(starts)
-    return starts_by_row
+    return Features({name: SequenceFeature(Value("int32")) for name in names})
 
 
 def resolve_pad_token_id(tokenizer: Any) -> int:
@@ -584,7 +451,8 @@ def resolve_pad_token_id(tokenizer: Any) -> int:
 class PackedCausalLMCollator:
     """Pad packed token rows and rebuild the columns that are not cached on disk.
 
-    Cached rows carry ``input_ids``, an optional ``labels``, and ``doc_starts``. Both
+    Cached rows carry ``input_ids``, an optional ``labels``, and -- for the packed BFD
+    strategies -- ``seq_lengths``, the per-document lengths of each packed row. Both
     ``attention_mask`` and (when absent) ``labels`` are reconstructed here, which
     removes the redundant all-ones mask column from the Arrow cache without changing
     what the model sees.
@@ -654,11 +522,15 @@ class PackedCausalLMCollator:
         """Ignore the token that starts a new document inside a packed row."""
 
         for row, item in enumerate(batch):
-            # Offset 0 is never a prediction target after the internal shift, so the
-            # first document of a row is already handled.
-            for start in item[DOC_STARTS_COLUMN]:
-                if start > 0:
-                    labels[row, start] = self.ignore_index
+            # `seq_lengths` is absent when packing is off or used the `wrapped`
+            # strategy, in which case the row holds a single, already-masked document.
+            offset = 0
+            for length in item.get(SEQ_LENGTHS_COLUMN) or ():
+                # Offset 0 is never a prediction target after the internal shift, so the
+                # first document of a row is already handled.
+                if offset > 0:
+                    labels[row, offset] = self.ignore_index
+                offset += length
 
 
 class BaseDataModule(LightningDataModule):
@@ -690,40 +562,31 @@ class BaseDataModule(LightningDataModule):
         preprocess_fn: Callable[..., Any],
         desc: str,
         *,
-        table_output: bool = False,
+        features: Optional[Features] = None,
         **kwargs: Any,
     ) -> Dataset | IterableDataset:
         """Apply a shared batched dataset preprocessing transform.
 
-        A transform that returns a dict of columns is merged into the input row, so it
-        cannot change the row count. One that returns a `pyarrow.Table` replaces the
-        input instead -- `table_output=True` -- which is what lets packing collapse rows.
+        The transform returns a dict of columns; `remove_columns` drops the source
+        columns so each mapped row becomes exactly that dict. A transform may return
+        fewer rows than its input batch to skip samples. `features` declares the output
+        schema, which also keeps an all-skipped batch from dropping its columns.
         """
 
-        transform = preprocess_fn
+        feature_kwargs = {} if features is None else {"features": features}
         if isinstance(dataset, IterableDataset):
-            if table_output:
-                # `IterableDataset.map` only lets a returned table change the row count
-                # when its input batch is an Arrow table too. Switching back to `None`
-                # keeps the dataloader handing plain dict rows to the collator.
-                features = dataset._resolve_features().features
-                dataset = dataset.with_format("arrow")
-
-                def transform(batch: pa.Table) -> Any:
-                    return preprocess_fn(decode_arrow_batch(batch, features))
-
-            mapped = dataset.map(
-                transform,
+            return dataset.map(
+                preprocess_fn,
                 batched=True,
                 batch_size=self.data_config.preprocessing_batch_size,
                 remove_columns=dataset_column_names(dataset),
+                **feature_kwargs,
                 **kwargs,
             )
-            return mapped.with_format(None) if table_output else mapped
 
         def run_map() -> Dataset:
             return dataset.map(
-                transform,
+                preprocess_fn,
                 batched=True,
                 batch_size=self.data_config.preprocessing_batch_size,
                 num_proc=self.data_config.num_workers,
@@ -731,21 +594,69 @@ class BaseDataModule(LightningDataModule):
                 load_from_cache_file=self.data_config.preprocessing_use_cache,
                 keep_in_memory=self.data_config.preprocessing_keep_in_memory,
                 desc=desc,
+                **feature_kwargs,
                 **kwargs,
             )
 
+        return self._run_with_shared_cache(run_map)
+
+    def pack_dataset(
+        self,
+        dataset: Dataset | IterableDataset,
+        desc: str,
+    ) -> Dataset | IterableDataset:
+        """Pack tokenized rows into `max_seq_length` rows with the shared packer.
+
+        `data_utils.pack_dataset` is a `Dataset.map` step that changes the row count, so
+        it only accepts an in-memory dataset. The `bfd` strategies append
+        `seq_lengths`, which the collator turns into the boundary loss mask.
+        """
+
+        if isinstance(dataset, IterableDataset):
+            if self.data_config.packing_enabled:
+                raise ValueError(
+                    "data.packing_enabled is not supported with data.streaming=true: "
+                    "packing requires an in-memory dataset. Disable streaming or packing."
+                )
+            return dataset
+
+        if self.data_config.packing_enabled:
+            if len(dataset) == 0:
+                raise ValueError(
+                    "No tokenized rows to pack: every sample was skipped. Check the dataset "
+                    "and its column_mapping, or disable data.packing_enabled."
+                )
+            map_kwargs = {
+                "num_proc": self.data_config.num_workers,
+                "load_from_cache_file": self.data_config.preprocessing_use_cache,
+                "keep_in_memory": self.data_config.preprocessing_keep_in_memory,
+                "desc": desc,
+            }
+            dataset = self._run_with_shared_cache(
+                lambda: pack_token_dataset(
+                    dataset,
+                    seq_length=self.data_config.max_seq_length,
+                    strategy=self.data_config.packing_strategy,
+                    map_kwargs=map_kwargs,
+                )
+            )
+        return dataset
+
+    def _run_with_shared_cache(self, run: Callable[[], Dataset]) -> Dataset:
+        """Run a cached `map` on rank zero and let the other ranks reuse its cache."""
+
         if not self._shared_cache_across_ranks():
-            return run_map()
+            return run()
 
         mapped = None
         try:
             if self.trainer.is_global_zero:
-                mapped = run_map()
+                mapped = run()
         finally:
             # Rank 0 reaches the barrier too: it is the one the other ranks wait on, and
             # an exception there must still release them instead of hanging the run.
             torch.distributed.barrier()
-        return mapped if mapped is not None else run_map()
+        return mapped if mapped is not None else run()
 
     def _shared_cache_across_ranks(self) -> bool:
         """Whether a multi-process run shares one readable `map` cache directory."""
@@ -758,15 +669,6 @@ class BaseDataModule(LightningDataModule):
             and trainer.world_size > 1
             and torch.distributed.is_available()
             and torch.distributed.is_initialized()
-        )
-
-    def build_sequence_packer(self, max_seq_length: int) -> SequencePacker:
-        """Construct a packer from the shared data configuration."""
-
-        return SequencePacker(
-            max_seq_length,
-            lookahead=self.data_config.packing_lookahead,
-            enabled=self.data_config.packing_enabled,
         )
 
     def _build_dataloader(

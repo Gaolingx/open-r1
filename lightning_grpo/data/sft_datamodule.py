@@ -6,7 +6,6 @@ from functools import partial
 import re
 from typing import Any, Callable, Optional
 
-import pyarrow as pa
 from datasets import Dataset, IterableDataset
 from lightning.pytorch.utilities import rank_zero_warn
 
@@ -16,10 +15,10 @@ from lightning_grpo.data.base import (
     ChatTemplateProcessor,
     ChatTemplateDataModule,
     PackedCausalLMCollator,
-    SequencePacker,
     iter_batch_samples,
     resolve_pad_token_id,
     resolve_shuffle_state,
+    token_column_features,
 )
 from lightning_grpo.utils.modeling_common import load_tokenizer
 
@@ -35,9 +34,10 @@ class SFTConfigurationError(RuntimeError):
 class SFTDataModule(ChatTemplateDataModule):
     """Lightning data module for supervised fine-tuning.
 
-    Chat samples are tokenized into `input_ids`/`labels`, packed into max-length rows,
-    and collated with the shared `PackedCausalLMCollator`, which rebuilds the attention
-    mask instead of caching it.
+    Chat samples are tokenized into `input_ids`/`labels` rows, packed into max-length
+    rows by the shared `data_utils.pack_dataset`, and collated with
+    `PackedCausalLMCollator`, which rebuilds the attention mask and the boundary loss
+    mask from `seq_lengths` instead of caching them.
 
     Labels are built on the untruncated conversation and only then cut to `max_seq_length`,
     keeping the tail, so truncation never silently drops assistant supervision.
@@ -67,17 +67,14 @@ class SFTDataModule(ChatTemplateDataModule):
         dataset_dict = self.load_dataset_dict()
 
         train_split = dataset_dict[self.data_config.train_split]
-        self.train_dataset = self._build_dataset(
-            train_split,
-            desc="Tokenizing and packing SFT dataset",
-        )
+        self.train_dataset = self._build_dataset(train_split, desc="SFT dataset")
 
         self.val_dataset = None
         val_split_name = self.resolve_val_split_name(dataset_dict)
         if val_split_name is not None:
             self.val_dataset = self._build_dataset(
                 dataset_dict[val_split_name],
-                desc="Tokenizing and packing SFT validation dataset",
+                desc="SFT validation dataset",
             )
 
     def _validate_assistant_only_loss_support(self) -> None:
@@ -131,11 +128,15 @@ class SFTDataModule(ChatTemplateDataModule):
         *,
         desc: str,
     ) -> Dataset | IterableDataset:
-        """Tokenize chat samples and pack them into max-length rows."""
+        """Tokenize chat samples, then pack the token rows into max-length rows."""
 
-        packer = self.build_sequence_packer(self.data_config.max_seq_length)
-        transform = self._build_transform(packer)
-        return self.map_dataset(dataset, transform, desc=desc, table_output=True)
+        tokenized = self.map_dataset(
+            dataset,
+            self._build_transform(),
+            desc=f"Tokenizing {desc}",
+            features=token_column_features("input_ids", "labels"),
+        )
+        return self.pack_dataset(tokenized, desc=f"Packing {desc}")
 
     @staticmethod
     def _extract_assistant_mask(processed: dict[str, Any]) -> list[bool]:
@@ -156,11 +157,8 @@ class SFTDataModule(ChatTemplateDataModule):
             return True
         return bool(message.get("tool_calls"))
 
-    def _build_transform(
-        self,
-        packer: SequencePacker,
-    ) -> Callable[[dict[str, list[Any]]], pa.Table]:
-        """Build the row -> packed token table transform."""
+    def _build_transform(self) -> Callable[[dict[str, list[Any]]], dict[str, list[Any]]]:
+        """Build the batch -> tokenized-columns transform."""
 
         chat_processor = self.chat_processor
         data_config = self.data_config
@@ -261,7 +259,8 @@ class SFTDataModule(ChatTemplateDataModule):
             max_length = data_config.max_seq_length
             if len(input_ids) > max_length:
                 # The SFT goal sits at the conversation end, so drop history from the front.
-                # `SequencePacker` never truncates, so the length invariant must hold here.
+                # `pack_dataset` truncates an overflowing sequence from the front of the
+                # list as well, but that would keep the history and drop the target.
                 input_ids = input_ids[-max_length:]
                 labels = labels[-max_length:]
                 if not any(label != data_config.ignore_index for label in labels):
@@ -269,7 +268,7 @@ class SFTDataModule(ChatTemplateDataModule):
 
             return {"input_ids": input_ids, "labels": labels}
 
-        def preprocess_batch(batch: dict[str, list[Any]]) -> pa.Table:
+        def preprocess_batch(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
             tokenized_samples: list[dict[str, list[int]]] = []
             skipped: list[str] = []
 
@@ -285,12 +284,10 @@ class SFTDataModule(ChatTemplateDataModule):
             if skipped:
                 rank_zero_warn(f"Skipped {len(skipped)} SFT sample(s): {sorted(set(skipped))}")
 
-            return packer.pack(
-                {
-                    "input_ids": [sample["input_ids"] for sample in tokenized_samples],
-                    "labels": [sample["labels"] for sample in tokenized_samples],
-                }
-            )
+            return {
+                "input_ids": [sample["input_ids"] for sample in tokenized_samples],
+                "labels": [sample["labels"] for sample in tokenized_samples],
+            }
 
         return preprocess_batch
 

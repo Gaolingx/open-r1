@@ -100,9 +100,10 @@ class DataConfig:
     preprocessing_keep_in_memory: bool = False
     add_system_ratio: float = 0.0
 
-    # sequence packing
+    # sequence packing (requires an in-memory dataset; unsupported with streaming)
     packing_enabled: bool = False
-    packing_lookahead: int = 0
+    packing_strategy: Literal["bfd", "bfd_split", "wrapped"] = "bfd"
+    # The BFD strategies record `seq_lengths`; `wrapped` cannot mask document boundaries.
     packing_boundary_loss_mask: bool = True
 
 

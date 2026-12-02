@@ -4,31 +4,25 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-import pyarrow as pa
 from datasets import Dataset, IterableDataset
 
 from lightning_grpo.data.base import (
     BaseDataModule,
     PackedCausalLMCollator,
-    SequencePacker,
     resolve_pad_token_id,
     resolve_shuffle_state,
+    token_column_features,
 )
 from lightning_grpo.utils.modeling_common import load_tokenizer
 from lightning_grpo.utils.configs.pretrain import PretrainConfig
 
 
-class PretrainTokenizeAndPack:
-    """Tokenize raw text and pack whole documents into max-length rows.
+class PretrainTextTokenizer:
+    """Tokenize raw text into one `input_ids` document per row.
 
-    Documents are never split across rows and never shrunk to make room, so the only
-    short rows are the tails of a packing batch, which the collator pads. That turns
-    most padding tokens into real training tokens. `SequencePacker` documents the
-    lookahead and table-output semantics.
-
-    Cached rows hold `input_ids` and `doc_starts` only: the all-ones `attention_mask`
-    and the `labels` copy are rebuilt by the collator, which removes two of the three
-    token arrays from the Arrow files.
+    Cached rows hold `input_ids` only: the all-ones `attention_mask` and the `labels`
+    copy are rebuilt by the collator, which removes two token arrays from the Arrow
+    files. The shared `data_utils.pack_dataset` step then packs whole documents.
     """
 
     def __init__(
@@ -37,11 +31,9 @@ class PretrainTokenizeAndPack:
         *,
         text_column: str,
         max_seq_length: int,
-        packer: SequencePacker,
     ) -> None:
         self.tokenizer = tokenizer
         self.text_column = text_column
-        self.packer = packer
         self.bos_token_id = getattr(tokenizer, "bos_token_id", None)
         self.eos_token_id = getattr(tokenizer, "eos_token_id", None)
         # Reserve room for the BOS/EOS wrappers that the tokenizer does not add itself.
@@ -58,8 +50,8 @@ class PretrainTokenizeAndPack:
             tokens.append(self.eos_token_id)
         return tokens
 
-    def __call__(self, batch: dict[str, list[Any]]) -> pa.Table:
-        """Tokenize one batch of raw texts and pack them into full-length rows."""
+    def __call__(self, batch: dict[str, list[Any]]) -> dict[str, list[list[int]]]:
+        """Tokenize one batch of raw texts into one document per row."""
 
         texts = [str(text) for text in batch[self.text_column]]
         encoded = self.tokenizer(
@@ -69,8 +61,7 @@ class PretrainTokenizeAndPack:
             padding=False,
             add_special_tokens=False,
         )
-        documents = [self._wrap_document(token_ids) for token_ids in encoded["input_ids"]]
-        return self.packer.pack({"input_ids": documents})
+        return {"input_ids": [self._wrap_document(token_ids) for token_ids in encoded["input_ids"]]}
 
 
 class PretrainDataModule(BaseDataModule):
@@ -87,32 +78,34 @@ class PretrainDataModule(BaseDataModule):
         )
 
     def _build_dataset(self, dataset: Dataset | IterableDataset, *, desc: str) -> Dataset | IterableDataset:
-        """Tokenize raw text and pack whole documents into max-length rows."""
+        """Tokenize raw text, then pack whole documents into max-length rows."""
 
-        transform = PretrainTokenizeAndPack(
+        transform = PretrainTextTokenizer(
             self.tokenizer,
             text_column=self.config.data.text_column,
             max_seq_length=self.config.data.max_seq_length,
-            packer=self.build_sequence_packer(self.config.data.max_seq_length),
         )
-        return self.map_dataset(dataset, transform, desc=desc, table_output=True)
+        tokenized = self.map_dataset(
+            dataset,
+            transform,
+            desc=f"Tokenizing {desc}",
+            features=token_column_features("input_ids"),
+        )
+        return self.pack_dataset(tokenized, desc=f"Packing {desc}")
 
     def setup(self, stage: Optional[str] = None) -> None:
         """Load, tokenize, and pack the pretraining dataset."""
 
         dataset_dict = self.load_dataset_dict()
         train_dataset = dataset_dict[self.config.data.train_split]
-        self.train_dataset = self._build_dataset(
-            train_dataset,
-            desc="Tokenizing and packing pretraining dataset",
-        )
+        self.train_dataset = self._build_dataset(train_dataset, desc="pretraining dataset")
 
         self.val_dataset = None
         val_split_name = self.resolve_val_split_name(dataset_dict)
         if val_split_name is not None:
             self.val_dataset = self._build_dataset(
                 dataset_dict[val_split_name],
-                desc="Tokenizing and packing pretraining validation dataset",
+                desc="pretraining validation dataset",
             )
 
     def train_dataloader(self):
