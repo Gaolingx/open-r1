@@ -7,7 +7,9 @@ shaping/gathering the rewards, and driving the objective for one rollout batch.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
+from types import ModuleType
 
 import pytest
 import torch
@@ -17,6 +19,7 @@ from lightning_grpo.models.grpo.loss import (
     GRPO_ALGORITHM_PRESETS,
     GRPORolloutRewards,
     approx_kl_divergence,
+    create_grpo_loss_computer,
     entropy_from_logits,
     masked_mean,
     materialize_vocab_parallel_logits,
@@ -133,6 +136,72 @@ class TestResolveGrpoAlgorithm:
             )
 
         assert algorithm.norm_adv_by_std_in_grpo is True
+
+
+class TestLossBackend:
+    @pytest.mark.parametrize(
+        ("preset", "overrides", "kernel_type", "epsilon_high"),
+        [
+            ("grpo", {}, "bnpo", 0.2),
+            ("dapo", {}, "bnpo", 0.28),
+            ("dr_grpo", {}, "dr_grpo", 0.2),
+            ("grpo", {"loss_agg_mode": "seq-mean-token-mean"}, "grpo", 0.2),
+            ("cispo", {"epsilon": 1.0}, "cispo", 6.0),
+            ("cispo", {}, None, None),
+            ("gspo", {}, None, None),
+            ("dapo", {"loss_agg_mode": "token-sum"}, None, None),
+            ("grpo", {"clip_ratio_c": 1.1}, None, None),
+        ],
+    )
+    def test_factory_selects_backend_by_objective(self, monkeypatch, preset, overrides, kernel_type, epsilon_high):
+        from lightning_grpo.models.grpo.liger_loss import LigerGRPOLossComputer
+        from lightning_grpo.models.grpo.loss import StandardGRPOLossComputer
+
+        calls = []
+
+        class Kernel:
+            def __init__(self, *, delta, temperature, **kwargs):
+                calls.append((kwargs["loss_type"], kwargs["epsilon_high"], delta, temperature))
+
+            def forward(self, *, num_items_in_batch=None):
+                raise AssertionError("Factory must not run the kernel")
+
+        chunked_loss = ModuleType("liger_kernel.chunked_loss")
+        chunked_loss.LigerFusedLinearGRPOLoss = Kernel
+        monkeypatch.setitem(sys.modules, "liger_kernel.chunked_loss", chunked_loss)
+        kwargs = dict(
+            rollout=rollout_config(loss_type=preset, **overrides),
+            reward_manager=FakeRewardManager(),
+            metrics_aggregator=None,
+            distributed=DistributedContext(),
+            policy_fn=lambda: None,
+            reference_policy_fn=lambda: None,
+            rollout_temperature=0.75,
+            use_liger_kernel=True,
+        )
+        if kernel_type is None:
+            with pytest.warns(UserWarning, match="using the standard PyTorch loss"):
+                computer = create_grpo_loss_computer(**kwargs)
+            assert isinstance(computer, StandardGRPOLossComputer)
+            assert not computer.replicate_lm_head
+            assert not calls
+        else:
+            computer = create_grpo_loss_computer(**kwargs)
+            assert isinstance(computer, LigerGRPOLossComputer)
+            assert computer.replicate_lm_head
+            assert calls == [(kernel_type, epsilon_high, None if kernel_type == "cispo" else 3.0, 0.75)]
+
+    @pytest.mark.parametrize("use_liger", [False, True])
+    def test_factory_rejects_loss_parallel_before_loading_liger(self, use_liger):
+        with pytest.raises(ValueError, match=r"loss_parallel=True.*training TP > 1"):
+            create_grpo_loss_computer(
+                rollout_config(loss_type="dapo"), None, None, DistributedContext(),
+                policy_fn=lambda: None,
+                reference_policy_fn=lambda: None,
+                rollout_temperature=1.0,
+                use_liger_kernel=use_liger,
+                loss_parallel_enabled=True,
+            )
 
 
 class TestOverlongPenalty:

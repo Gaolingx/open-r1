@@ -89,31 +89,49 @@ class GRPOLightningModule(MixedMeshGradientClippingMixin, GRPOToolCallMixin, L.L
         if self.training_tp_group is not None and (self.config.rollout.engine != "vllm" or self.config.rollout.tool_calling.enabled):
             raise ValueError("GRPO with training TP > 1 requires vLLM rollout with tool calling disabled.")
 
-        # Apply liger kernel
+        def policy_provider() -> torch.nn.Module:
+            return self.policy
+
+        algorithm = resolve_grpo_algorithm(self.config.rollout)
+        self.reward_manager = GRPORewardManager(self.config.reward, self.tokenizer, device=self.device, training_tp_group=self.training_tp_group)
+        self.metrics_aggregator = GRPOMetricsAggregator(
+            self,
+            clip_reporting=algorithm.preset.clip_reporting,
+            reward_names=self.reward_manager.reward_names,
+        )
+        self.loss_computer = create_grpo_loss_computer(
+            self.config.rollout,
+            self.reward_manager,
+            self.metrics_aggregator,
+            self._build_distributed_context(),
+            policy_fn=policy_provider,
+            reference_policy_fn=lambda: self.reference_model,
+            use_liger_kernel=self.config.liger_kernel.liger_grpo_enabled(),
+            rollout_temperature=self.config.rollout.temperature,
+            loss_parallel_enabled=(
+                self.training_tp_group is not None and self.config.distributed.tensor_parallel.loss_parallel
+            ),
+            compiled=self.config.liger_kernel.compiled,
+            algorithm=algorithm,
+        )
+
         if self.config.liger_kernel.patch_model_enabled():
             apply_liger_kernel(model=self.policy, kernel_config=self.config.liger_kernel.kernel_config)
 
-        configure_expert_parallel(self.policy, self.config.distributed, self.device_mesh)
-        configure_tensor_parallel(self.policy, self.config.distributed, self.device_mesh)
-        configure_fully_shard(self.policy, self.config.distributed, self.config.precision, self.device_mesh)
+        for model in (self.policy, self.reference_model):
+            if model is not None:
+                configure_expert_parallel(model, self.config.distributed, self.device_mesh)
+                configure_tensor_parallel(
+                    model,
+                    self.config.distributed,
+                    self.device_mesh,
+                    replicate_lm_head=self.loss_computer.replicate_lm_head,
+                )
+                configure_fully_shard(model, self.config.distributed, self.config.precision, self.device_mesh)
         self.policy = compile_model_if_configured(self.policy, self.config.model)
 
-        # Lightning moves the model to the device only after this hook returns, but the vLLM weight sync below
-        # runs over a NCCL communicator that rejects CPU tensors. A no-op once FSDP2 has already sharded onto
-        # the device.
+        # vLLM's initial NCCL weight sync runs before Lightning moves the model.
         self.policy.to(self.device)
-
-        def policy_provider() -> torch.nn.Module:
-            """Return the policy as it is bound right now, not as it was when loaded."""
-
-            return self.policy
-
-        def reference_policy_provider() -> torch.nn.Module | None:
-            """Return the reference model, or ``None`` when KL regularization is off."""
-
-            return self.reference_model
-
-        distributed = self._build_distributed_context()
         self.rollout_coordinator = LocalGenerateRolloutCoordinator(
             RolloutContext(
                 rollout=self.config.rollout,
@@ -128,32 +146,6 @@ class GRPOLightningModule(MixedMeshGradientClippingMixin, GRPOToolCallMixin, L.L
             policy_provider,
         )
         self.rollout_coordinator.update_policy()
-        if self.reference_model is not None:
-            configure_expert_parallel(self.reference_model, self.config.distributed, self.device_mesh)
-            configure_tensor_parallel(self.reference_model, self.config.distributed, self.device_mesh)
-            configure_fully_shard(self.reference_model, self.config.distributed, self.config.precision, self.device_mesh)
-
-        self.reward_manager = GRPORewardManager(self.config.reward, self.tokenizer, device=self.device, training_tp_group=self.training_tp_group)
-        self.metrics_aggregator = GRPOMetricsAggregator(
-            self,
-            clip_reporting=resolve_grpo_algorithm(self.config.rollout).preset.clip_reporting,
-            reward_names=self.reward_manager.reward_names,
-        )
-
-        # ``create_grpo_loss_computer`` honours the Liger request only when the kernel
-        # implements the selected loss; otherwise it warns and uses the standard path.
-        self.loss_computer = create_grpo_loss_computer(
-            self.config.rollout,
-            self.reward_manager,
-            self.metrics_aggregator,
-            distributed,
-            policy_fn=policy_provider,
-            reference_policy_fn=reference_policy_provider,
-            use_liger_kernel=self.config.liger_kernel.liger_grpo_enabled(),
-            rollout_temperature=self.config.rollout.temperature,
-            loss_parallel_enabled=self.config.distributed.tensor_parallel.loss_parallel,
-            compiled=self.config.liger_kernel.compiled,
-        )
 
     def _shared_step(self, batch: dict[str, list[Any]], stage: str) -> torch.Tensor:
         """Generate rollouts, compute GRPO loss, and log metrics."""

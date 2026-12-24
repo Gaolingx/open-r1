@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import get_args
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = PROJECT_ROOT / "src"
@@ -14,6 +15,8 @@ for path in (PROJECT_ROOT, SRC_ROOT):
         sys.path.insert(0, path_str)
 
 import lightning as L
+
+from lightning_grpo.utils.configs.base import TrainerPrecision
 
 from lightning_grpo.utils.configs.sft import SFTConfig
 from lightning_grpo.data.sft_datamodule import SFTDataModule
@@ -43,7 +46,7 @@ def parse_args() -> argparse.Namespace:
         "--precision",
         type=str,
         default=None,
-        choices=["16", "32", "bf16", "16-mixed", "bf16-mixed"],
+        choices=get_args(TrainerPrecision),
         help="Training precision",
     )
     parser.add_argument(

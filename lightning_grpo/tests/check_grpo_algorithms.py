@@ -143,6 +143,8 @@ def build_computer(
         rollout_temperature=1.0,
         compiled=False,
     )
+    if use_liger and not computer.replicate_lm_head:
+        raise AssertionError(f"Expected the Liger backend for {rollout.loss_type}, got {type(computer).__name__}")
     return computer, policy, sink
 
 
@@ -151,6 +153,7 @@ def run_case(
     *,
     loss_type: str = "grpo",
     advantage_estimator: str | None = None,
+    epsilon: float = 0.2,
     use_liger: bool = False,
     overlong_buffer_len: int = 0,
     kl_beta: float = 0.01,
@@ -163,10 +166,10 @@ def run_case(
 ):
     rollout = GRPORolloutConfig(
         loss_type=loss_type,
+        epsilon=epsilon,
         max_completion_length=COMP_LEN,
         num_generations=num_generations,
         kl_beta=kl_beta,
-        epsilon=0.2,
         overlong_buffer_len=overlong_buffer_len,
         overlong_penalty_factor=1.0,
         advantage_estimator=advantage_estimator,
@@ -343,11 +346,11 @@ def main() -> int:
     if torch.cuda.is_available():
         print("=" * 78)
         print("[6] Liger fused kernel (cuda)")
-        from lightning_grpo.models.grpo.liger_loss import LIGER_LOSS_TYPES
-
-        for loss_type in LIGER_LOSS_TYPES:
+        for loss_type, epsilon in (("grpo", 0.2), ("dapo", 0.2), ("dr_grpo", 0.2), ("cispo", 1.0)):
             try:
-                info = run_case(f"liger/{loss_type}", loss_type=loss_type, use_liger=True, device="cuda")
+                info = run_case(
+                    f"liger/{loss_type}", loss_type=loss_type, epsilon=epsilon, use_liger=True, device="cuda"
+                )
                 print(f"  OK   liger/{loss_type:<6} loss={info['loss']:+.6f} reward={info['reward']:+.3f}")
             except Exception as error:  # noqa: BLE001
                 failures.append((f"liger/{loss_type}", repr(error)))

@@ -18,110 +18,15 @@ The function implemented in this file should be used by trainer with different d
 implement PPO-like algorithms.
 """
 
-__all__ = [
-    "ADV_ESTIMATOR_REGISTRY",
-    "POLICY_LOSS_REGISTRY",
-    "ActorConfig",
-    "AdvantageEstimator",
-    "PolicyLossSubConfig",
-    "agg_loss",
-    "get_adv_estimator_fn",
-    "get_policy_loss_fn",
-    "register_adv_est",
-    "register_policy_loss",
-]
-
 from collections import defaultdict
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
 
-from lightning_grpo.utils.loss.functional import (
-    clip_by_value,
-    entropy_from_logits,
-    masked_mean,
-    masked_sum,
-    masked_whiten,
-)
-
-
-class _TorchFunctionalShim:
-    """Stand-in for ``verl.utils.torch_functional``.
-
-    The vendored algorithm bodies call ``verl_F.<helper>`` in ~90 places;
-    exposing the same namespace keeps those call sites byte-for-byte identical
-    while dropping the verl runtime dependency.
-    """
-
-    masked_mean = staticmethod(masked_mean)
-    masked_sum = staticmethod(masked_sum)
-    masked_whiten = staticmethod(masked_whiten)
-    entropy_from_logits = staticmethod(entropy_from_logits)
-    clip_by_value = staticmethod(clip_by_value)
-
-
-verl_F = _TorchFunctionalShim()
-
-
-@dataclass
-class PolicyLossSubConfig:
-    """The subset of ``config.policy_loss`` read by the vendored policy losses."""
-
-    dro_beta: float = 0.1
-    clip_cov_ratio: float = 2.0e-4
-    clip_cov_lb: float = 1.0
-    clip_cov_ub: float = 5.0
-    kl_cov_ratio: float = 2.0e-4
-    ppo_kl_coef: float = 1.0
-    rollout_correction: dict[str, Any] | None = None
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """Dict-like accessor matching ``omegaconf.DictConfig.get``."""
-
-        return getattr(self, key, default)
-
-
-@dataclass
-class ActorConfig:
-    """Self-contained stand-in for ``verl.workers.config.ActorConfig``.
-
-    Only the attributes actually read by the policy losses in this module are
-    modelled. Two design notes:
-
-    * ``clip_ratio_low`` / ``clip_ratio_high`` default to ``None`` so a loss can
-      fall back to the symmetric ``clip_ratio`` when they are not set; DAPO-style
-      *clip-higher* simply sets them to different values.
-    * ``global_batch_info`` is forwarded verbatim as ``**kwargs`` to
-      :func:`agg_loss`. Keep it empty for Lightning/FSDP training: gradients are
-      averaged across data-parallel ranks by the strategy, so each rank must
-      normalize with its *local* token counts, i.e. ``dp_size == 1``.
-    """
-
-    clip_ratio: float = 0.2
-    clip_ratio_low: float | None = None
-    clip_ratio_high: float | None = None
-    clip_ratio_c: float = 3.0
-    gamma: float = 1.0
-    tau_pos: float = 1.0
-    tau_neg: float = 1.0
-    global_batch_info: dict[str, Any] = field(default_factory=dict)
-    policy_loss: PolicyLossSubConfig = field(default_factory=PolicyLossSubConfig)
-    extra: dict[str, Any] = field(default_factory=dict)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """Dict-like accessor used by several vendored policy losses.
-
-        ``None`` attributes count as "unset" and fall back to ``default``:
-        ``config.get("clip_ratio_c", 3.0)`` must not return ``None``.
-        """
-
-        if key in self.extra:
-            return self.extra[key]
-        value = getattr(self, key, None)
-        return default if value is None else value
+from lightning_grpo.utils.loss import functional as verl_F
+from lightning_grpo.utils.loss.algorithm_config import ActorConfig
 
 
 PolicyLossFn = Callable[
@@ -329,9 +234,8 @@ def compute_grpo_passk_outcome_advantage(
         advantages: (bs, response_length)
         returns: (bs, response_length)
     """
-    assert config is not None
-    # if True, normalize advantage by std within group
-    norm_adv_by_std_in_grpo = config.get("norm_adv_by_std_in_grpo", True)
+    if config is not None:
+        norm_adv_by_std_in_grpo = config.get("norm_adv_by_std_in_grpo", norm_adv_by_std_in_grpo)
     scores = token_level_rewards.sum(dim=-1)  # (bs,)
     advantages = torch.zeros_like(scores)
 
@@ -699,6 +603,12 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
+        # A fully masked batch (e.g. every token rejected by rollout sampling) contributes a zero loss
+        # instead of 0/0. The clamp keeps the division traceable.
+        if isinstance(batch_num_tokens, torch.Tensor):
+            batch_num_tokens = batch_num_tokens.clamp(min=1)
+        else:
+            batch_num_tokens = max(batch_num_tokens, 1)
         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
@@ -712,6 +622,10 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
+        if isinstance(global_batch_size, torch.Tensor):
+            global_batch_size = global_batch_size.clamp_min(1)
+        else:
+            global_batch_size = max(global_batch_size, 1)
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
@@ -726,11 +640,34 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
+        if isinstance(global_batch_size, torch.Tensor):
+            global_batch_size = global_batch_size.clamp_min(1)
+        else:
+            global_batch_size = max(global_batch_size, 1)
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
     return loss
+
+
+def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
+    """Resolve the clip ranges of the PPO-clip loss.
+
+    Args:
+        config: Actor configuration.
+
+    Returns:
+        Tuple of the lower clip range, the upper clip range and the dual-clip bound. An unset
+        lower or upper range falls back to ``clip_ratio``.
+    """
+    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
+    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
+    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
+        "clip_ratio_c", 3.0
+    )
+    return clip_ratio_low, clip_ratio_high, clip_ratio_c
 
 
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
@@ -742,6 +679,7 @@ def compute_policy_loss_vanilla(
     loss_agg_mode: str = "token-mean",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    metrics_as_tensors: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -764,16 +702,14 @@ def compute_policy_loss_vanilla(
             config for the actor.
         rollout_log_probs: `(torch.Tensor)`:
             log probabilities of actions under the rollout policy, shape (batch_size, response_length).
+        metrics_as_tensors (bool, optional):
+            Return the metrics as tensors instead of floats, skipping the ``.item()`` calls. Use it when the loss is
+            traced or compiled. Defaults to False.
     """
 
     assert config is not None
-    assert isinstance(config, ActorConfig)
-    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
-    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
-    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
-    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
-        "clip_ratio_c", 3.0
-    )
+    clip_ratio = config.clip_ratio
+    clip_ratio_low, clip_ratio_high, clip_ratio_c = ppo_clip_ratios(config)
 
     cliprange = clip_ratio
     cliprange_low = clip_ratio_low
@@ -820,10 +756,12 @@ def compute_policy_loss_vanilla(
     )
 
     pg_metrics = {
-        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-        "actor/ppo_kl": ppo_kl.detach().item(),
-        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+        "actor/pg_clipfrac": pg_clipfrac.detach(),
+        "actor/ppo_kl": ppo_kl.detach(),
+        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach(),
     }
+    if not metrics_as_tensors:
+        pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
     return pg_loss, pg_metrics
 
 
@@ -860,7 +798,6 @@ def compute_policy_loss_dppo_tv(
     """
 
     assert config is not None
-    assert isinstance(config, ActorConfig)
     # Note: the clip_ratio is different from the standard PPO, it is the TV divergence threshold for DPPO.
     clip_divergence = config.clip_ratio
     clip_divergence_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_divergence
@@ -941,7 +878,6 @@ def compute_policy_loss_dppo_kl(
     """
 
     assert config is not None
-    assert isinstance(config, ActorConfig)
     # Note: the clip_ratio is different from the standard PPO, it is the KL divergence threshold for DPPO.
     clip_divergence = config.clip_ratio
     clip_divergence_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_divergence
@@ -1233,7 +1169,6 @@ def compute_policy_loss_clip_cov(
             Upper bound for clipping covariance. Defaults to 5.0.
     """
     assert config is not None
-    assert isinstance(config, ActorConfig)
     assert config.policy_loss is not None
 
     clip_cov_ratio = config.policy_loss.clip_cov_ratio if config.policy_loss.clip_cov_ratio is not None else 0.0002
@@ -1329,7 +1264,6 @@ def compute_policy_loss_kl_cov(
             Coefficient for the KL penalty term in the loss. Defaults to 1.
     """
     assert config is not None
-    assert isinstance(config, ActorConfig)
     assert config.policy_loss is not None
 
     kl_cov_ratio = config.policy_loss.kl_cov_ratio if config.policy_loss.kl_cov_ratio is not None else 0.0002
@@ -1406,7 +1340,6 @@ def compute_policy_loss_geo_mean(
     """
 
     assert config is not None
-    assert isinstance(config, ActorConfig)
     clip_ratio = config.clip_ratio  # Clipping parameter. See https://arxiv.org/abs/1707.06347.
     clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
     clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
@@ -1565,6 +1498,7 @@ def compute_policy_loss_reinforce(
     loss_agg_mode: str = "seq-mean-token-sum",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: Optional[torch.Tensor] = None,
+    sc_correction: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Compute REINFORCE-style policy gradient loss with optional IS correction.
 
@@ -1594,6 +1528,8 @@ def compute_policy_loss_reinforce(
         config: Actor config (required for global_batch_info).
         rollout_is_weights: Pre-computed IS weights (π_current / π_rollout).
             Shape: (batch_size, seq_length). None to disable IS correction.
+        sc_correction: Score-centering term per token, added as ``advantages * sc_correction``
+            after the IS weighting. Shape: (batch_size, seq_length). None to disable.
 
     Returns:
         Tuple of (loss, metrics):
@@ -1617,6 +1553,8 @@ def compute_policy_loss_reinforce(
     else:
         # Standard REINFORCE: L = -E[log π · A]
         pg_losses = -advantages * log_prob
+    if sc_correction is not None:
+        pg_losses = pg_losses + advantages * sc_correction
 
     # Aggregate loss
     pg_loss = agg_loss(
@@ -1633,6 +1571,7 @@ def compute_policy_loss_reinforce(
     pg_metrics = {
         "actor/ppo_kl": kl_divergence.detach().item(),
     }
+    if sc_correction is not None:
+        pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), response_mask).item()
 
     return pg_loss, pg_metrics
-

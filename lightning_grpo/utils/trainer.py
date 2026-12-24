@@ -74,6 +74,7 @@ def build_trainer(config: TrainingBaseConfig) -> L.Trainer:
     val_check_interval = config.val_check_interval if config.val_check_interval > 0 else None
 
     return L.Trainer(
+        precision=config.precision.trainer_precision,
         default_root_dir=config.output_dir,
         max_epochs=config.optimization.max_epochs,
         max_steps=config.optimization.max_steps,

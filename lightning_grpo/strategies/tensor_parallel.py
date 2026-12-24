@@ -56,7 +56,7 @@ def get_resolved_tp_plan(
     model: nn.Module,
     tp_config: Any,
     *,
-    liger_fused_ce: bool = False,
+    replicate_lm_head: bool = False,
 ) -> dict[str, str]:
     resolved_plan = {}
 
@@ -72,16 +72,11 @@ def get_resolved_tp_plan(
         resolved_plan.update(tp_config.plan_overrides)
 
     lm_head_key = "lm_head"
-    if liger_fused_ce:
-        # Liger's fused linear CE consumes ``lm_head.weight`` directly instead of calling
-        # the module, so the colwise output all-gather never runs. A vocab-sharded weight
-        # would therefore be indexed with global token ids (out-of-bounds inside the
-        # Triton kernel), so keep lm_head replicated instead.
-        if resolved_plan.pop(lm_head_key, None) is not None:
-            rank_zero_info(
-                "Liger fused CE is enabled: keeping `lm_head` replicated because the fused "
-                "loss bypasses the tensor-parallel gather hook."
-            )
+    if replicate_lm_head:
+        # Fused losses read the LM head parameters directly, bypassing its TP hooks.
+        resolved_plan = {
+            name: style for name, style in resolved_plan.items() if lm_head_key not in name.split(".")
+        }
     elif lm_head_key in resolved_plan:
         resolved_plan[lm_head_key] = (
             "colwise_loss_parallel" if tp_config.loss_parallel else "colwise_gather_output"
@@ -135,9 +130,9 @@ def apply_custom_tensor_parallel(
     device_mesh: torch.distributed.device_mesh.DeviceMesh,
     tp_config: Any,
     *,
-    liger_fused_ce: bool = False,
+    replicate_lm_head: bool = False,
 ):
-    final_plan = get_resolved_tp_plan(model, tp_config, liger_fused_ce=liger_fused_ce)
+    final_plan = get_resolved_tp_plan(model, tp_config, replicate_lm_head=replicate_lm_head)
     if not final_plan:
         return model
 
@@ -162,7 +157,7 @@ def configure_tensor_parallel(
     distributed_config: DistributedConfig,
     device_mesh: torch.distributed.device_mesh.DeviceMesh,
     *,
-    liger_fused_ce: bool = False,
+    replicate_lm_head: bool = False,
 ) -> None:
     if not _tp_enabled(distributed_config):
         return
@@ -180,5 +175,5 @@ def configure_tensor_parallel(
         root_module,
         device_mesh,
         distributed_config.tensor_parallel,
-        liger_fused_ce=liger_fused_ce,
+        replicate_lm_head=replicate_lm_head,
     )

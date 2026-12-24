@@ -57,12 +57,13 @@ def test_lm_head_follows_loss_parallel_when_liger_ce_is_disabled():
     assert get_resolved_tp_plan(model, _tp(loss_parallel=True))["lm_head"] == "colwise_loss_parallel"
 
 
-def test_lm_head_is_dropped_when_liger_fused_ce_is_enabled():
+def test_lm_head_is_dropped_when_replicate_lm_head_is_enabled():
     model = _model(tp_plan={"lm_head": "colwise_gather_output"}, base_plan=BASE_PLAN)
+    tp = _tp(overrides={"lm_head.weight": "colwise", "base_model.model.lm_head.bias": "colwise"})
 
-    plan = get_resolved_tp_plan(model, _tp(), liger_fused_ce=True)
+    plan = get_resolved_tp_plan(model, tp, replicate_lm_head=True)
 
-    assert "lm_head" not in plan
+    assert not any("lm_head" in name.split(".") for name in plan)
     assert plan["model.layers.*.mlp.experts"] == "moe_tp_experts"
 
 

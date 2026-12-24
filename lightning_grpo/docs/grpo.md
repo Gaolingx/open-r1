@@ -175,9 +175,9 @@ rollout:
 
 ```yaml
 rollout:
-  loss_type: cispo       # grpo | dapo | dr_grpo | cispo | gspo | sapo | dinpo | ...
+  loss_type: cispo       # grpo | dapo | dr_grpo | cispo | gspo | sapo | ...
   epsilon: 0.2
-  epsilon_high: 5.0      # cispo 只裁上界，所以给很大的值
+  epsilon_high: 5.0      # PyTorch CISPO 的裁剪范围为 [1 - epsilon, 1 + epsilon_high]
   kl_beta: 0.1
   use_reference_model: true
   temperature: 0.8
@@ -191,6 +191,8 @@ rollout:
 
 `loss_type` 是一个**算法预设**，同时定下裁剪方式、优势估计器和 loss 聚合方式；
 显式设置 `advantage_estimator` / `loss_agg_mode` 可以覆盖预设默认值。
+开启 Liger 后，只有裁剪和聚合方式都匹配才会使用 fused loss，否则告警并使用 PyTorch。
+默认 CISPO 启用双边裁剪，因此会回退。训练 TP > 1 可以使用 fused loss，但不支持 `tensor_parallel.loss_parallel: true`。
 
 ⚠️ **`max_completion_length` 是 GRPO 最容易踩的坑**：如果答案被截断，
 `<answer>` 闭合不了 → `accuracy=0`、`format=0` → 同一个 prompt 的 N 条 completion

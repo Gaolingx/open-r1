@@ -10,6 +10,7 @@ import dacite
 from dacite import Config as DaciteConfig
 
 DataFiles = str | list[str] | dict[str, str | list[str]]
+TrainerPrecision = Literal["bf16-mixed", "16-mixed", "16-true", "bf16-true", "32-true"]
 
 
 @dataclass
@@ -17,7 +18,7 @@ class PrecisionConfig:
     """Precision and numerics settings for Lightning training."""
 
     model_param_dtype: Literal["bf16", "fp16", "fp32"] = "bf16"
-    trainer_precision: Literal["bf16-mixed", "16-mixed", "16-true", "bf16-true", "32-true"] = "bf16-mixed"
+    trainer_precision: TrainerPrecision = "bf16-mixed"
     fsdp_param_dtype: Literal["bf16", "fp16", "fp32"] = "bf16"
     fsdp_reduce_dtype: Literal["bf16", "fp16", "fp32"] = "bf16"
     tf32: bool = True

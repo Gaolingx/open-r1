@@ -57,7 +57,7 @@ class PretrainLightningModule(MixedMeshGradientClippingMixin, L.LightningModule)
             self.model,
             self.config.distributed,
             self.device_mesh,
-            liger_fused_ce=self.config.liger_kernel.liger_ce_enabled(),
+            replicate_lm_head=self.config.liger_kernel.liger_ce_enabled(),
         )
         configure_fully_shard(self.model, self.config.distributed, self.config.precision, self.device_mesh)
         self.model = compile_model_if_configured(self.model, self.config.model)

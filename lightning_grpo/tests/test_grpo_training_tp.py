@@ -1,5 +1,6 @@
+import sys
 from datetime import timedelta
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -12,7 +13,62 @@ from lightning_grpo.models.grpo.reward import GRPORewardManager
 from lightning_grpo.models.grpo.rollout_module.rollout_engine import VLLMRolloutEngineWrapper
 from lightning_grpo.models.grpo.rollout_module.vllm.vllm_generation import VLLMGeneration
 from lightning_grpo.tests.support import StubTokenizer
-from lightning_grpo.utils.configs.grpo import GRPORewardConfig
+from lightning_grpo.utils.configs.base import DistributedConfig, LigerConfig, TensorParallelConfig
+from lightning_grpo.utils.configs.grpo import GRPOConfig, GRPORewardConfig, GRPORolloutConfig
+
+
+@pytest.mark.parametrize(("tp_size", "loss_type", "loss_parallel", "expected_replication"), [
+    (2, "dapo", False, True),
+    (2, "cispo", False, False),
+    (2, "dapo", True, None),
+    (1, "dapo", True, True),
+])
+def test_backend_configures_both_tp_heads_before_rollout(monkeypatch, tp_size, loss_type, loss_parallel, expected_replication):
+    from lightning_grpo.models import grpo_module
+    from lightning_grpo.models.grpo.contracts import DistributedContext
+
+    events = []
+    config = GRPOConfig(
+        distributed=DistributedConfig(
+            strategy="model_parallel",
+            tensor_parallel=TensorParallelConfig(enabled=True, loss_parallel=loss_parallel),
+        ),
+        liger_kernel=LigerConfig(enabled=True, enable_patch_model=False),
+        rollout=GRPORolloutConfig(engine="vllm", loss_type=loss_type),
+    )
+    device_mesh = {"tensor_parallel": SimpleNamespace(size=lambda: tp_size, get_group=object)}
+    module = SimpleNamespace(
+        config=config, policy=torch.nn.Linear(2, 2), reference_model=torch.nn.Linear(2, 2),
+        device_mesh=device_mesh, _build_distributed_context=DistributedContext,
+        tokenizer=StubTokenizer(), device=torch.device("cpu"), trainer=SimpleNamespace(world_size=tp_size),
+        global_rank=0, local_rank=0,
+    )
+
+    class Kernel:
+        def __init__(self, *, delta, temperature, **kwargs):
+            events.append(("kernel", kwargs["loss_type"]))
+
+    chunked_loss = ModuleType("liger_kernel.chunked_loss")
+    chunked_loss.LigerFusedLinearGRPOLoss = Kernel
+    monkeypatch.setitem(sys.modules, "liger_kernel.chunked_loss", chunked_loss)
+    monkeypatch.setattr(grpo_module, "GRPORewardManager", lambda *a, **k: SimpleNamespace(reward_names=[]))
+    monkeypatch.setattr(grpo_module, "configure_expert_parallel", lambda *a: None)
+    monkeypatch.setattr(grpo_module, "configure_fully_shard", lambda *a: None)
+    monkeypatch.setattr(grpo_module, "configure_tensor_parallel", lambda model, *a, replicate_lm_head: events.append((model, replicate_lm_head)))
+    monkeypatch.setattr(grpo_module, "LocalGenerateRolloutCoordinator", lambda *a: SimpleNamespace(update_policy=lambda: events.append("rollout")))
+
+    if expected_replication is None:
+        with pytest.raises(ValueError, match="loss_parallel=True"):
+            grpo_module.GRPOLightningModule.configure_model(module)
+        assert events == []
+        return
+    if not expected_replication:
+        with pytest.warns(UserWarning, match="using the standard PyTorch loss"):
+            grpo_module.GRPOLightningModule.configure_model(module)
+    else:
+        grpo_module.GRPOLightningModule.configure_model(module)
+        assert events.pop(0) == ("kernel", "bnpo")
+    assert events == [(module.policy, expected_replication), (module.reference_model, expected_replication), "rollout"]
 
 
 def test_tp_peer_packs_leader_trajectory(monkeypatch):

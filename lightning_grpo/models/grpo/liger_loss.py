@@ -10,6 +10,7 @@ Reference: https://github.com/linkedin/Liger-Kernel
 
 from __future__ import annotations
 
+from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -17,7 +18,7 @@ from torch.distributed.tensor import DTensor
 
 from lightning_grpo.utils.modeling_common import get_lm_head_model, get_transformer_backbone_model
 from lightning_grpo.models.grpo.contracts import DistributedContext, PolicyFn, RewardScorer
-from lightning_grpo.models.grpo.loss import GRPOLossComputer
+from lightning_grpo.models.grpo.loss import GRPOLossComputer, GRPOLossContext, ResolvedGRPOAlgorithm
 
 if TYPE_CHECKING:
     from lightning_grpo.models.grpo.metrics import GRPOMetricsAggregator
@@ -27,32 +28,27 @@ if TYPE_CHECKING:
 def _materialize_liger_lm_head(
     lm_head: torch.nn.Module,
     *,
-    loss_parallel_enabled: bool,
+    loss_parallel_enabled: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Gather lm_head parameters for Liger from DTensors (FSDP2 only)."""
+    """Materialize the LM head without gathering shards across training TP ranks."""
 
     if loss_parallel_enabled:
         raise RuntimeError(
-            "Liger fused loss is incompatible with Tensor Parallelism (loss_parallel=True). "
-            "Please disable Tensor Parallelism when using Liger Kernel."
-        )
-
-    tp_plan = getattr(lm_head, "_hf_tp_plan", None)
-    if tp_plan is not None:
-        raise RuntimeError(
-            f"Liger fused loss is incompatible with Tensor Parallelism. "
-            f"You are currently using TP plan: {tp_plan}. "
-            f"Please disable Tensor Parallelism (set tensor_parallel_size=1) when using Liger Kernel, "
-            f"or disable Liger Kernel if you want to use TP."
+            "Liger fused loss does not support loss_parallel=True; disable loss parallelism."
         )
 
     weight = lm_head.weight
     bias = getattr(lm_head, "bias", None)
+    for param in (weight, bias):
+        if isinstance(param, DTensor) and "tensor_parallel" in (param.device_mesh.mesh_dim_names or ()):
+            tp_dim = param.device_mesh.mesh_dim_names.index("tensor_parallel")
+            if not param.placements[tp_dim].is_replicate():
+                raise RuntimeError("Liger fused loss requires an LM head replicated across training TP ranks.")
 
     if isinstance(weight, DTensor):
         weight = weight.full_tensor()
-        if bias is not None and isinstance(bias, DTensor):
-            bias = bias.full_tensor()
+    if isinstance(bias, DTensor):
+        bias = bias.full_tensor()
 
     return weight, bias
 
@@ -208,17 +204,26 @@ class LigerDPOLossComputer:
         }
 
 
-#: Preset name -> ``LigerFusedLinearGRPOLoss`` ``loss_type``.
-#:
-#: The kernel implements a fixed family of clipped surrogates. DAPO reuses the GRPO
-#: objective and only differs through its asymmetric clip bounds, which are forwarded
-#: separately as ``epsilon_low``/``epsilon_high``.
-LIGER_LOSS_TYPES: dict[str, str] = {
-    "grpo": "grpo",
-    "dapo": "grpo",
-    "dr_grpo": "dr_grpo",
-    "cispo": "cispo",
-}
+def liger_grpo_kernel_type(algorithm: ResolvedGRPOAlgorithm) -> str | None:
+    if not algorithm.preset.liger_supported:
+        return None
+    if algorithm.preset.policy_loss == "cispo":
+        # Liger's CISPO has no lower bound and takes an absolute upper bound.
+        if algorithm.epsilon_low >= 1.0 and algorithm.loss_agg_mode == "token-mean":
+            return "cispo"
+        return None
+    if algorithm.preset.policy_loss != "vanilla":
+        return None
+    # Liger's delta also caps positive advantages, so it must not cut into the PPO clip range.
+    if algorithm.actor_config.clip_ratio_c <= 1.0 or algorithm.actor_config.clip_ratio_c < max(
+        1 - algorithm.epsilon_low, 1 + algorithm.epsilon_high
+    ):
+        return None
+    return {
+        "token-mean": "bnpo",
+        "seq-mean-token-mean": "grpo",
+        "seq-mean-token-sum-norm": "dr_grpo",
+    }.get(algorithm.loss_agg_mode)
 
 
 class LigerGRPOLossComputer(GRPOLossComputer):
@@ -230,11 +235,10 @@ class LigerGRPOLossComputer(GRPOLossComputer):
     recomputation, but the memory savings enable larger batch sizes or longer
     sequences.
 
-    Only the objectives in :data:`LIGER_LOSS_TYPES` are implemented by the kernel; the
-    factory in ``loss.py`` falls back to the standard PyTorch path for anything else.
+    The factory falls back to PyTorch when the fused kernel cannot represent the objective.
     """
 
-    supported_loss_types = frozenset(LIGER_LOSS_TYPES)
+    replicate_lm_head = True
 
     def __init__(
         self,
@@ -246,7 +250,8 @@ class LigerGRPOLossComputer(GRPOLossComputer):
         policy_fn: PolicyFn,
         reference_policy_fn: PolicyFn,
         rollout_temperature: float,
-        loss_parallel_enabled: bool = False,
+        algorithm: ResolvedGRPOAlgorithm,
+        kernel_type: str,
         compiled: bool = True,
     ) -> None:
         try:
@@ -265,24 +270,25 @@ class LigerGRPOLossComputer(GRPOLossComputer):
             policy_fn=policy_fn,
             reference_policy_fn=reference_policy_fn,
             rollout_temperature=rollout_temperature,
-            loss_parallel_enabled=loss_parallel_enabled,
+            algorithm=algorithm,
         )
 
-        if self.algorithm.loss_type not in LIGER_LOSS_TYPES:
-            raise RuntimeError(
-                f"LigerFusedLinearGRPOLoss does not implement loss_type='{self.algorithm.loss_type}'. "
-                f"Supported loss types: {sorted(LIGER_LOSS_TYPES)}. "
-                "Use the standard PyTorch loss path instead."
-            )
+        if (
+            not {"delta", "temperature"} <= signature(LigerFusedLinearGRPOLoss).parameters.keys()
+            or (kernel_type == "cispo" and "num_items_in_batch" not in signature(LigerFusedLinearGRPOLoss.forward).parameters)
+        ):
+            raise RuntimeError("This fused GRPO objective requires liger-kernel>=0.8.1; upgrade it or disable enable_liger_grpo.")
 
+        self.kernel_type = kernel_type
         self.liger_grpo_loss = LigerFusedLinearGRPOLoss(
             beta=rollout.kl_beta,
             compiled=compiled,
-            epsilon_low=self.algorithm.epsilon_low,
-            epsilon_high=self.algorithm.epsilon_high,
+            epsilon_low=algorithm.epsilon_low,
+            epsilon_high=1 + algorithm.epsilon_high if kernel_type == "cispo" else algorithm.epsilon_high,
             temperature=rollout_temperature,
             use_ref_model=rollout.use_reference_model,
-            loss_type=LIGER_LOSS_TYPES[self.algorithm.loss_type],
+            loss_type=kernel_type,
+            delta=None if kernel_type == "cispo" else algorithm.actor_config.clip_ratio_c,
             max_completion_length=rollout.max_completion_length,
         )
 
@@ -324,18 +330,17 @@ class LigerGRPOLossComputer(GRPOLossComputer):
                     logits_to_keep=logits_to_keep,
                 )
             ref_hidden_state = ref_hidden_state.contiguous()
-            ref_weight, ref_bias = _materialize_liger_lm_head(
-                get_lm_head_model(reference_model),
-                loss_parallel_enabled=self.loss_parallel_enabled,
-            )
+            ref_weight, ref_bias = _materialize_liger_lm_head(get_lm_head_model(reference_model))
 
         loss_mask = context.loss_mask.to(last_hidden_state.dtype).contiguous()
         advantages = context.advantages.to(last_hidden_state.device)
 
-        weight, bias = _materialize_liger_lm_head(
-            get_lm_head_model(policy),
-            loss_parallel_enabled=self.loss_parallel_enabled,
-        )
+        weight, bias = _materialize_liger_lm_head(get_lm_head_model(policy))
+        kernel_kwargs = {}
+        if self.kernel_type == "cispo":
+            # Keep the same local micro-batch denominator as the PyTorch path, not Liger's world all-reduce.
+            world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+            kernel_kwargs["num_items_in_batch"] = context.loss_mask.sum(dtype=torch.float32) * world_size
         loss, liger_metrics = self.liger_grpo_loss(
             last_hidden_state,
             weight,
@@ -348,7 +353,14 @@ class LigerGRPOLossComputer(GRPOLossComputer):
             ref_hidden_state,
             ref_weight,
             ref_bias,
+            **kernel_kwargs,
         )
+        if self.kernel_type in {"grpo", "dr_grpo"}:
+            # Liger counts fully masked rows; verl excludes them and uses the actual width for Dr.GRPO.
+            valid_rows = loss_mask.any(dim=1).sum().clamp_min(1)
+            loss = loss * (loss_mask.shape[0] / valid_rows)
+            if self.kernel_type == "dr_grpo":
+                loss = loss * (self.rollout.max_completion_length / loss_mask.shape[1])
         return loss, self._kernel_metrics(liger_metrics, loss_mask)
 
     def _kernel_metrics(

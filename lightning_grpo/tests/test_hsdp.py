@@ -35,6 +35,15 @@ def test_disabled_tp_rejects_explicit_tp_mesh():
         build_strategy(DistributedConfig(strategy='model_parallel', tensor_parallel_size=2))
 
 
+@pytest.mark.parametrize("strategy", ["ddp", "fsdp2", "model_parallel"])
+def test_trainer_uses_requested_precision(strategy):
+    from lightning_grpo.utils.configs.base import DistributedConfig, TrainingBaseConfig
+    from lightning_grpo.utils.trainer import build_trainer
+
+    config = TrainingBaseConfig(distributed=DistributedConfig(strategy=strategy, accelerator="cpu", devices=1))
+    assert build_trainer(config).precision == "bf16-mixed"
+
+
 @pytest.fixture(autouse=True)
 def _clear_mesh_cache():
     _HSDP_MESH_CACHE.clear()

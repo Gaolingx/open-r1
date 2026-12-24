@@ -195,6 +195,14 @@ class TestAggLoss:
         assert algos.agg_loss(loss_mat, loss_mask, "seq-mean-token-sum") == pytest.approx(2.0)
         assert algos.agg_loss(loss_mat, loss_mask, "token-mean") == pytest.approx(4.0 / 3.0)
 
+    @pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-sum-norm", "seq-mean-token-mean"])
+    def test_empty_mask_produces_zero_loss_and_gradients(self, mode) -> None:
+        values = self.loss_mat.clone().requires_grad_(True)
+        loss = algos.agg_loss(values, torch.zeros_like(self.loss_mask), mode)
+        loss.backward()
+        assert loss.item() == 0.0
+        assert not values.grad.any()
+
     def test_unknown_mode_raises(self) -> None:
         with pytest.raises(ValueError, match="Invalid loss_agg_mode"):
             algos.agg_loss(self.loss_mat, self.loss_mask, "mean")

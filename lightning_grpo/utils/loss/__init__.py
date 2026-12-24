@@ -1,8 +1,7 @@
 """Reusable loss primitives and RL algorithm implementations.
 
-``functional`` holds the small masked-tensor helpers that the vendored
-algorithms rely on; ``core_algos`` holds the self-contained port of
-``verl/trainer/ppo/core_algos.py`` (advantage estimators and policy losses).
+When syncing ``core_algos`` from verl, retain only the supported registrations
+and use local ``functional`` and ``algorithm_config`` in place of verl imports.
 """
 
 from lightning_grpo.utils.loss.functional import (

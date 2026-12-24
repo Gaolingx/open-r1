@@ -94,7 +94,7 @@ lightning_grpo/
 | `--config` | **必填**，YAML 路径 |
 | `--resume_from_checkpoint` | `.ckpt` 路径、目录，或 `last` |
 | `--seed` | 覆盖 `config.seed` |
-| `--precision` | `16`/`32`/`bf16`/`16-mixed`/`bf16-mixed` |
+| `--precision` | 覆盖 `precision.trainer_precision`：`16-true` / `32-true` / `bf16-true` / `16-mixed` / `bf16-mixed`；策略或设备不支持时直接报错 |
 | `--gpus` | 覆盖 `distributed.devices`（整数） |
 | `--lora_init_path` | 从已有 LoRA 权重热启动（自动开启 LoRA） |
 | `--output_dir` | 覆盖 `output_dir` |

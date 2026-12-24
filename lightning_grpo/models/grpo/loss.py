@@ -14,6 +14,7 @@ from torch.distributed.tensor.parallel import loss_parallel
 
 from lightning_grpo.models.grpo.contracts import DistributedContext, PolicyFn, RewardScorer, uses_greedy_baseline
 from lightning_grpo.utils.loss import core_algos as algos
+from lightning_grpo.utils.loss.algorithm_config import ActorConfig, PolicyLossSubConfig
 
 if TYPE_CHECKING:
     from lightning_grpo.models.grpo.metrics import GRPOMetricsAggregator
@@ -468,8 +469,7 @@ GRPO_ALGORITHM_PRESETS: dict[str, GRPOAlgorithmPreset] = {
         description=(
             "CISPO (https://arxiv.org/pdf/2506.13585): clip the *detached* importance "
             "weight bilaterally and multiply it by the current log-probability, so gradients "
-            "only flow through log pi. epsilon_high defaults to 5.0 to preserve the "
-            "historical upper-only clamp; lower it for a symmetric objective."
+            "only flow through log pi. The clip bounds are 1 - epsilon and 1 + epsilon_high."
         ),
     ),
     "gspo": GRPOAlgorithmPreset(
@@ -576,7 +576,7 @@ class ResolvedGRPOAlgorithm:
     norm_adv_by_std_in_grpo: bool
     epsilon_low: float
     epsilon_high: float
-    actor_config: algos.ActorConfig
+    actor_config: ActorConfig
 
 
 def _normalize_loss_type(loss_type: str) -> str:
@@ -638,7 +638,7 @@ def resolve_grpo_algorithm(rollout_config: Any) -> ResolvedGRPOAlgorithm:
 
     loss_agg_mode = rollout_config.loss_agg_mode or preset.loss_agg_mode
 
-    actor_config = algos.ActorConfig(
+    actor_config = ActorConfig(
         clip_ratio=epsilon_low,
         clip_ratio_low=epsilon_low,
         clip_ratio_high=epsilon_high,
@@ -646,7 +646,7 @@ def resolve_grpo_algorithm(rollout_config: Any) -> ResolvedGRPOAlgorithm:
         gamma=float(getattr(rollout_config, "gamma", 1.0)),
         tau_pos=float(getattr(rollout_config, "sapo_tau_pos", 1.0)),
         tau_neg=float(getattr(rollout_config, "sapo_tau_neg", 1.0)),
-        policy_loss=algos.PolicyLossSubConfig(
+        policy_loss=PolicyLossSubConfig(
             dro_beta=float(getattr(rollout_config, "dro_beta", 0.1)),
             clip_cov_ratio=float(getattr(rollout_config, "clip_cov_ratio", 2.0e-4)),
             clip_cov_lb=float(getattr(rollout_config, "clip_cov_lb", 1.0)),
@@ -727,8 +727,7 @@ class GRPOLossComputer(ABC):
     piece can be unit tested on its own.
     """
 
-    #: ``loss_type`` values the subclass can actually evaluate.
-    supported_loss_types: ClassVar[frozenset[str]] = frozenset()
+    replicate_lm_head: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -740,7 +739,7 @@ class GRPOLossComputer(ABC):
         policy_fn: PolicyFn,
         reference_policy_fn: PolicyFn,
         rollout_temperature: float,
-        loss_parallel_enabled: bool = False,
+        algorithm: ResolvedGRPOAlgorithm | None = None,
     ) -> None:
         self.rollout = rollout
         self.reward_manager = reward_manager
@@ -751,8 +750,7 @@ class GRPOLossComputer(ABC):
         self.policy_fn = policy_fn
         self.reference_policy_fn = reference_policy_fn
         self.rollout_temperature = rollout_temperature
-        self.loss_parallel_enabled = loss_parallel_enabled
-        self.algorithm = resolve_grpo_algorithm(rollout)
+        self.algorithm = algorithm if algorithm is not None else resolve_grpo_algorithm(rollout)
         self._uses_greedy_baseline = uses_greedy_baseline(self.algorithm.advantage_estimator)
 
     # ------------------------------------------------------------------ API
@@ -1078,38 +1076,6 @@ class StandardGRPOLossComputer(GRPOLossComputer):
     registering it there and adding a preset here.
     """
 
-    supported_loss_types = frozenset(GRPO_ALGORITHM_PRESETS)
-
-    def __init__(
-        self,
-        rollout: GRPORolloutConfig,
-        reward_manager: RewardScorer,
-        metrics_aggregator: GRPOMetricsAggregator,
-        distributed: DistributedContext,
-        *,
-        policy_fn: PolicyFn,
-        reference_policy_fn: PolicyFn,
-        rollout_temperature: float,
-        loss_parallel_enabled: bool = False,
-    ) -> None:
-        if loss_parallel_enabled:
-            raise RuntimeError(
-                "Standard GRPO loss is incompatible with Tensor Parallel loss parallelism "
-                "(distributed.tensor_parallel.loss_parallel=True). Disable loss parallelism to "
-                "use this path; otherwise vocab-sharded logits would be silently replicated "
-                "per rank, risking OOM."
-            )
-        super().__init__(
-            rollout,
-            reward_manager,
-            metrics_aggregator,
-            distributed,
-            policy_fn=policy_fn,
-            reference_policy_fn=reference_policy_fn,
-            rollout_temperature=rollout_temperature,
-            loss_parallel_enabled=loss_parallel_enabled,
-        )
-
     def _policy_loss(self, context: GRPOLossContext) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Evaluate the configured policy objective on materialized logits."""
 
@@ -1211,35 +1177,40 @@ def create_grpo_loss_computer(
     rollout_temperature: float,
     loss_parallel_enabled: bool = False,
     compiled: bool = True,
+    algorithm: ResolvedGRPOAlgorithm | None = None,
 ) -> GRPOLossComputer:
-    """Build the loss computer, using the Liger fused kernel only where it applies.
+    """Select the loss backend without changing the configured objective."""
 
-    ``LigerFusedLinearGRPOLoss`` implements a fixed set of objectives, so the request is
-    honoured only when the selected algorithm is one of them. Otherwise the standard
-    PyTorch path is used (with a warning) instead of quietly training a different objective.
-    """
-
-    algorithm = resolve_grpo_algorithm(rollout)
-    if use_liger_kernel and algorithm.preset.liger_supported:
-        # Imported lazily: the Liger path needs the optional ``liger_kernel`` package and
-        # this module is imported by every training entry point.
-        from lightning_grpo.models.grpo.liger_loss import LigerGRPOLossComputer
-
-        return LigerGRPOLossComputer(
-            rollout,
-            reward_manager,
-            metrics_aggregator,
-            distributed,
-            policy_fn=policy_fn,
-            reference_policy_fn=reference_policy_fn,
-            rollout_temperature=rollout_temperature,
-            loss_parallel_enabled=loss_parallel_enabled,
-            compiled=compiled,
+    if loss_parallel_enabled:
+        raise ValueError(
+            "GRPO does not support distributed.tensor_parallel.loss_parallel=True with training TP > 1. "
+            "Disable loss_parallel; tensor parallelism itself is supported."
         )
+
+    if algorithm is None:
+        algorithm = resolve_grpo_algorithm(rollout)
     if use_liger_kernel:
+        from lightning_grpo.models.grpo.liger_loss import LigerGRPOLossComputer, liger_grpo_kernel_type
+
+        kernel_type = liger_grpo_kernel_type(algorithm)
+        if kernel_type is not None:
+            return LigerGRPOLossComputer(
+                rollout,
+                reward_manager,
+                metrics_aggregator,
+                distributed,
+                policy_fn=policy_fn,
+                reference_policy_fn=reference_policy_fn,
+                rollout_temperature=rollout_temperature,
+                algorithm=algorithm,
+                kernel_type=kernel_type,
+                compiled=compiled,
+            )
         warnings.warn(
-            "liger_kernel is enabled but LigerFusedLinearGRPOLoss does not implement "
-            f"loss_type='{algorithm.loss_type}'; falling back to the standard PyTorch loss path.",
+            f"No compatible Liger GRPO kernel for loss_type={algorithm.loss_type!r}, "
+            f"loss_agg_mode={algorithm.loss_agg_mode!r}, epsilon={algorithm.epsilon_low}, "
+            f"epsilon_high={algorithm.epsilon_high}, clip_ratio_c={algorithm.actor_config.clip_ratio_c}; "
+            "using the standard PyTorch loss.",
             stacklevel=2,
         )
     return StandardGRPOLossComputer(
@@ -1250,5 +1221,5 @@ def create_grpo_loss_computer(
         policy_fn=policy_fn,
         reference_policy_fn=reference_policy_fn,
         rollout_temperature=rollout_temperature,
-        loss_parallel_enabled=loss_parallel_enabled,
+        algorithm=algorithm,
     )

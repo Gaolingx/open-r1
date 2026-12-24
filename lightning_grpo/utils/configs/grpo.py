@@ -140,8 +140,7 @@ class GRPORolloutConfig:
     # --- Importance-ratio clipping ------------------------------------------
     epsilon: float = 0.2
     # ``None`` means "use the preset default": ``epsilon`` for symmetric PPO-style
-    # clipping, 0.28 for DAPO ("clip-higher") and 5.0 for CISPO (which historically
-    # only clipped the upper side).
+    # clipping, 0.28 for DAPO ("clip-higher") and 5.0 for CISPO.
     epsilon_high: Optional[float] = None
     # Lower bound of the ratio for dual-clip PPO (https://arxiv.org/pdf/1912.09729).
     clip_ratio_c: float = 3.0
